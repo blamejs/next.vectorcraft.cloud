@@ -1,0 +1,697 @@
+//! Blending in CMYK documents ([`crate::ink`]): blend modes and opacity composite inks.
+
+use crate::*;
+use craft_geom::shapes;
+use vectorcraft_color::blend::MASK_LUM;
+use vectorcraft_color::{BlendMode as Blend, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::{Appearance, ColorMode, ImageBlob, ImageObject, Node, OpacityMask};
+
+fn rect(d: &mut Document, r: Rect, c: Color) -> Node {
+    Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(c), Paint::None, 0.0))
+}
+
+fn add(d: &mut Document, n: Node) {
+    let l = d.layers[0].id;
+    d.insert(Some(l), usize::MAX, n).unwrap();
+}
+
+/// `below` over the whole 20 pt page and `top` (10 pt in the middle) with `mode` and `opacity`.
+fn doc(mode: ColorMode, below: Option<Color>, top: Color, blend: Blend, opacity: f32) -> Document {
+    let mut d = Document::new_with_mode(20.0, 20.0, mode);
+    if let Some(b) = below {
+        let n = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), b);
+        add(&mut d, n);
+    }
+    let mut n = rect(&mut d, Rect::new(5.0, 5.0, 15.0, 15.0), top);
+    (n.blend, n.opacity) = (blend, opacity);
+    add(&mut d, n);
+    d
+}
+
+/// The centre pixel, rendered on white.
+fn centre(d: &Document) -> [u8; 4] {
+    Renderer::new().render_region(d, d.artboards[0].rect, 1.0, true).pixel(10, 10)
+}
+
+/// Screen colour of inks `cmyk`.
+fn shown(cmyk: [f32; 4]) -> [u8; 4] {
+    Color::cmyk(cmyk[0], cmyk[1], cmyk[2], cmyk[3]).to_rgba8(1.0)
+}
+
+fn near(a: [u8; 4], b: [u8; 4], tol: i32) -> bool {
+    a.iter().zip(b).all(|(x, y)| (*x as i32 - y as i32).abs() <= tol)
+}
+
+const CYAN: Color = Color::Cmyk { c: 1.0, m: 0.0, y: 0.0, k: 0.0 };
+const MAGENTA: Color = Color::Cmyk { c: 0.0, m: 1.0, y: 0.0, k: 0.0 };
+
+#[test]
+fn cyan_multiplied_over_magenta_prints_both_inks() {
+    let got = centre(&doc(ColorMode::Cmyk, Some(MAGENTA), CYAN, Blend::Multiply, 1.0));
+    let want = shown([1.0, 1.0, 0.0, 0.0]);
+    assert!(near(got, want, 1), "{got:?} ≠ C100 M100 {want:?}");
+    // Multiplying the screen colours instead gives a visibly different blue.
+    let (c, m) = (CYAN.to_rgb(), MAGENTA.to_rgb());
+    let screen = [0, 1, 2].map(|i| (c[i] * m[i] * 255.0).round() as i32);
+    assert!((0..3).any(|i| (screen[i] - want[i] as i32).abs() > 10), "{screen:?} vs {want:?}");
+}
+
+#[test]
+fn opacity_mixes_inks() {
+    let got = centre(&doc(ColorMode::Cmyk, None, CYAN, Blend::Normal, 0.5));
+    assert!(near(got, shown([0.5, 0.0, 0.0, 0.0]), 2), "{got:?}");
+}
+
+#[test]
+fn black_blends_on_its_own_plane() {
+    let k = |k| Color::cmyk(0.0, 0.0, 0.0, k);
+    // Multiply adds black ink: K50 over K50 leaves 25% of the paper.
+    let got = centre(&doc(ColorMode::Cmyk, Some(k(0.5)), k(0.5), Blend::Multiply, 1.0));
+    assert!(near(got, shown([0.0, 0.0, 0.0, 0.75]), 2), "{got:?}");
+    // Luminosity takes the source's black, Color keeps the backdrop's.
+    let got = centre(&doc(ColorMode::Cmyk, Some(CYAN), k(0.6), Blend::Luminosity, 1.0));
+    assert!(near(got, shown([0.0, 0.0, 0.0, 0.6]), 3), "{got:?}");
+    // (Over a backdrop of black ink alone the C, M, Y plane is paper: its luminance takes the
+    // source's colour out.)
+    let got = centre(&doc(ColorMode::Cmyk, Some(k(0.5)), CYAN, Blend::Color, 1.0));
+    assert!(near(got, shown([0.0, 0.0, 0.0, 0.5]), 2), "{got:?}");
+}
+
+#[test]
+fn rgb_documents_keep_screen_colours() {
+    let rgb = |c: &Color| {
+        let [r, g, b] = c.to_rgb();
+        Color::rgb(r, g, b)
+    };
+    // RGB documents multiply screen colours.
+    let got = centre(&doc(ColorMode::Rgb, Some(rgb(&MAGENTA)), rgb(&CYAN), Blend::Multiply, 1.0));
+    let (c, m) = (CYAN.to_rgb(), MAGENTA.to_rgb());
+    let want = [0, 1, 2].map(|i| (c[i] * m[i] * 255.0).round() as u8);
+    assert!(near(got, [want[0], want[1], want[2], 255], 1), "{got:?} ≠ {want:?}");
+    assert!(!Renderer::blends_in_cmyk(&doc(ColorMode::Rgb, None, CYAN, Blend::Normal, 0.5), &RenderOptions::default()));
+}
+
+/// A CMYK document is drawn by ink planes with or without transparency (#1503, #1978): a Gray
+/// fill, an RGB fill and a gradient show the same pixels whether a translucent object elsewhere
+/// on the page, or a translucent symbol placed nowhere, is there or not.
+#[test]
+fn unrelated_transparency_leaves_cmyk_colours_as_they_are() {
+    let mut d = Document::new_with_mode(40.0, 10.0, ColorMode::Cmyk);
+    let grey = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::gray(0.9));
+    add(&mut d, grey);
+    let red = rect(&mut d, Rect::new(10.0, 0.0, 20.0, 10.0), Color::rgb(1.0, 0.0, 0.0));
+    add(&mut d, red);
+    let stops = vec![GradientStop::new(0.0, Color::rgb(0.0, 0.8, 0.2)), GradientStop::new(1.0, Color::gray(0.6))];
+    let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 0.0, 30.0, 10.0)), Appearance::basic(ramp, Paint::None, 0.0));
+    add(&mut d, n);
+    assert!(Renderer::blends_in_cmyk(&d, &RenderOptions::default()), "an opaque CMYK document is drawn by ink planes");
+    let pixels = |d: &Document| {
+        let r = Renderer::new().render_region(d, d.artboards[0].rect, 1.0, true);
+        [(5, 5), (15, 5), (25, 5)].map(|(x, y)| r.pixel(x, y))
+    };
+    let opaque = pixels(&d);
+    // The Gray fill shows as its black ink.
+    assert!(near(opaque[0], shown([0.0, 0.0, 0.0, 0.9]), 2), "{:?}", opaque[0]);
+    let mut veiled = d.clone();
+    let mut veil = rect(&mut veiled, Rect::new(32.0, 2.0, 38.0, 8.0), CYAN);
+    veil.opacity = 0.5;
+    add(&mut veiled, veil);
+    assert_eq!(pixels(&veiled), opaque, "a translucent object beside them");
+    let mut symbol = d.clone();
+    let mut art = rect(&mut symbol, Rect::new(0.0, 0.0, 5.0, 5.0), CYAN);
+    art.blend = Blend::Multiply;
+    symbol.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+    assert_eq!(pixels(&symbol), opaque, "a symbol with a blend mode, placed nowhere");
+    // Outline view and Separations Preview still paint without the ink planes.
+    let outline = RenderOptions { outline: true, ..Default::default() };
+    assert!(!Renderer::blends_in_cmyk(&d, &outline));
+}
+
+/// A node's thumbnail (Layers, Links, Symbols) shows a CMYK document's colors as the page does,
+/// through the ink planes: a Gray fill and an RGB fill, in bytes and in words. In Outline view
+/// neither draws through the planes.
+#[test]
+fn thumbnails_show_colors_as_the_page_does() {
+    let mut d = Document::new_with_mode(20.0, 10.0, ColorMode::Cmyk);
+    let grey = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::gray(0.9));
+    add(&mut d, grey);
+    let red = rect(&mut d, Rect::new(10.0, 0.0, 20.0, 10.0), Color::rgb(1.0, 0.0, 0.0));
+    add(&mut d, red);
+    let page = Renderer::new().render_region(&d, d.artboards[0].rect, 1.0, true);
+    let thumbnail = |n: &Node, opts: &RenderOptions| {
+        let mut r = Renderer::new();
+        let bytes = r.render_node_thumbnail_with(&d, n, 20, None, opts).unwrap();
+        let words = r.render_node_thumbnail_words_with(&d, n, 20, None, opts).unwrap();
+        assert!(bytemuck::cast_slice::<u32, u8>(&words.pixels) == bytes.pixels.as_slice(), "both pixel layouts draw the same");
+        bytes.pixel(10, 10)
+    };
+    let nodes = d.layers[0].children().unwrap().to_vec();
+    for (n, at) in nodes.iter().zip([(5, 5), (15, 5)]) {
+        let got = thumbnail(n, &RenderOptions::default());
+        assert!(near(got, page.pixel(at.0, at.1), 1), "{got:?} vs the page's {:?}", page.pixel(at.0, at.1));
+        // A node render through the page's view draws the same pixel.
+        let drawn = Renderer::new().render_node(&d, n, 20, 10, Affine::IDENTITY).unwrap().pixel(at.0, at.1);
+        assert!(near(drawn, page.pixel(at.0, at.1), 1), "{drawn:?} vs the page's {:?}", page.pixel(at.0, at.1));
+    }
+    // Screen colors draw the Gray fill darker than its black ink shows; Outline view draws no fill.
+    assert!(!near(page.pixel(5, 5), Color::gray(0.9).to_rgba8(1.0), 2));
+    let outline = RenderOptions { outline: true, ..Default::default() };
+    assert_eq!(thumbnail(&nodes[0], &outline)[3], 0, "an outline thumbnail leaves the fill's inside empty");
+}
+
+/// A translucent node's thumbnail on white paper takes the paper on its ink planes, as the page
+/// does, so its color matches the page, supersampled too; the margin keeps the paper's exact color.
+#[test]
+fn a_translucent_thumbnail_takes_its_paper_as_the_page_does() {
+    let d = doc(ColorMode::Cmyk, None, Color::gray(0.9), Blend::Normal, 0.5);
+    let top = d.layers[0].children().unwrap()[0].clone();
+    let page = centre(&d);
+    let supersampled = RenderOptions { supersample: true, ..Default::default() };
+    for opts in [RenderOptions::default(), supersampled] {
+        let mut r = Renderer::new();
+        let thumb = r.render_node_thumbnail_with(&d, &top, 20, Some([255; 4]), &opts).unwrap();
+        assert!(near(thumb.pixel(10, 10), page, 1), "{:?} vs the page's {page:?}", thumb.pixel(10, 10));
+        assert_eq!(thumb.pixel(0, 0), [255; 4], "the margin shows the paper's exact color");
+        let words = r.render_node_thumbnail_words_with(&d, &top, 20, Some([255; 4]), &opts).unwrap();
+        assert!(bytemuck::cast_slice::<u32, u8>(&words.pixels) == thumb.pixels.as_slice(), "both pixel layouts draw the same");
+    }
+}
+
+/// A 200 × 150 pt CMYK page drawn by ink planes: a Gray background, translucent ellipses in each
+/// blend mode, an object with an opacity mask, one with a drop shadow, a gradient with a
+/// translucent stop, an overprinting fill and objects across the page's edges.
+fn busy_page() -> Document {
+    let mut d = Document::new_with_mode(200.0, 150.0, ColorMode::Cmyk);
+    let back = rect(&mut d, Rect::new(0.0, 0.0, 200.0, 150.0), Color::gray(0.3));
+    add(&mut d, back);
+    for i in 0..240 {
+        let (x, y) = ((i * 37 % 200) as f64, (i * 53 % 150) as f64);
+        let c = Color::cmyk((i % 5) as f32 / 4.0, (i % 7) as f32 / 6.0, (i % 3) as f32 / 2.0, (i % 4) as f32 / 8.0);
+        let mut n = Node::path(
+            d.alloc_id(),
+            shapes::ellipse(Rect::new(x - 9.0, y - 6.0, x + 9.0, y + 6.0)),
+            Appearance::basic(Paint::solid(c), Paint::solid(MAGENTA), 0.6),
+        );
+        (n.blend, n.opacity) = (Blend::ALL[i % Blend::ALL.len()], 0.4 + (i % 6) as f32 / 10.0);
+        add(&mut d, n);
+    }
+    let mut masked = rect(&mut d, Rect::new(20.0, 20.0, 90.0, 70.0), CYAN);
+    let mask = Node::path(
+        d.alloc_id(),
+        shapes::ellipse(Rect::new(30.0, 25.0, 80.0, 65.0)),
+        Appearance::basic(Paint::solid(Color::gray(0.4)), Paint::None, 0.0),
+    );
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+    add(&mut d, masked);
+    let mut shadowed = rect(&mut d, Rect::new(110.0, 20.0, 170.0, 60.0), Color::cmyk(0.0, 0.2, 0.9, 0.0));
+    let shadow = serde_json::json!({"x": 6.0, "y": 6.0, "blur": 4.0, "opacity": 75.0, "mode": "multiply"});
+    shadowed.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: shadow, visible: true });
+    add(&mut d, shadowed);
+    let stops = vec![GradientStop::new(0.0, CYAN), GradientStop { opacity: 0.3, ..GradientStop::new(1.0, MAGENTA) }];
+    let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 90.0, 120.0, 130.0)), Appearance::basic(ramp, Paint::None, 0.0));
+    add(&mut d, n);
+    let mut over = rect(&mut d, Rect::new(100.0, 80.0, 160.0, 120.0), Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    if let Some(AppearanceItem::Fill(f)) = over.appearance.items.first_mut() {
+        f.overprint = true;
+    }
+    add(&mut d, over);
+    for r in [Rect::new(-15.0, -10.0, 25.0, 20.0), Rect::new(180.0, 130.0, 230.0, 170.0), Rect::new(-30.0, 60.0, 260.0, 75.0)] {
+        let mut n = rect(&mut d, r, Color::cmyk(0.7, 0.0, 0.3, 0.1));
+        n.opacity = 0.7;
+        add(&mut d, n);
+    }
+    d
+}
+
+/// The renderer's threads each compose a band of a frame's two ink planes, and the frame has the
+/// pixels that one thread composes, with and without a background.
+#[test]
+fn ink_planes_compose_on_the_renderer_threads() {
+    let d = busy_page();
+    let canvas = RenderOptions { background: Some([224, 224, 224, 255]), artboards: true, overprint_preview: true, ..Default::default() };
+    for opts in [RenderOptions::default(), canvas] {
+        let frame = |threads: u16| {
+            let mut r = Renderer::new();
+            r.threads = threads;
+            let pixels = r.render(&d, 1200, 900, Affine::scale(6.0), &opts).pixels;
+            (pixels, r.stats.ink_threads)
+        };
+        let (one, threads) = frame(0);
+        assert_eq!(threads, 1);
+        for n in [3, 8] {
+            let (pixels, threads) = frame(n);
+            assert_eq!(threads, usize::from(n), "composed on {threads} threads, not {n}");
+            assert!(pixels == one, "{n} threads changed pixels");
+        }
+    }
+}
+
+#[test]
+fn opacity_masks_take_screen_luminance() {
+    let mut d = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+    let mut n = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let art = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), CYAN);
+    n.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+    add(&mut d, n);
+    let [r, g, b] = CYAN.to_rgb();
+    let cover = MASK_LUM[0] * r + MASK_LUM[1] * g + MASK_LUM[2] * b;
+    let got = centre(&d);
+    assert!(near(got, shown([0.0, 0.0, 0.0, cover]), 3), "{got:?} ≠ K{cover}");
+}
+
+#[test]
+fn placed_images_are_separated_not_blackened() {
+    let mut d = doc(ColorMode::Cmyk, None, CYAN, Blend::Normal, 0.5);
+    let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]));
+    let mut png = vec![];
+    {
+        let __dyn: image::DynamicImage = img.into();
+        let (__w, __h) = (__dyn.width(), __dyn.height());
+        let (__layout, __sample, __raw) = match __dyn {
+            image::DynamicImage::ImageLuma8(b) => (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLumaA8(b) => (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgb8(b) => (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgba8(b) => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLuma16(b) => (
+                craft_image_codecs::ChannelLayout::Gray,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageLumaA16(b) => (
+                craft_image_codecs::ChannelLayout::GrayA,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgb16(b) => (
+                craft_image_codecs::ChannelLayout::Rgb,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgba16(b) => (
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            other => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, other.into_rgba8().into_raw()),
+        };
+        let __cimg = craft_image_codecs::Image::from_raw(__w, __h, __layout, __sample, __raw).unwrap();
+        craft_image_codecs::encode(&__cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
+            .map(|__b| png.extend_from_slice(&__b))
+    }
+    .unwrap();
+    d.images.insert("red".into(), ImageBlob::new("image/png", png));
+    let n = Node::new(
+        d.alloc_id(),
+        NodeKind::Image(Box::new(ImageObject {
+            key: "red".into(),
+            width: 4,
+            height: 4,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    add(&mut d, n);
+    let got = Renderer::new().render_region(&d, d.artboards[0].rect, 1.0, true).pixel(1, 1);
+    let cms = vectorcraft_color::cms::active();
+    let [r, g, b] = cms.cmyk_to_srgb(cms.srgb_to_cmyk([1.0, 0.0, 0.0], cms.settings().intent), false).map(|v| (v * 255.0).round() as u8);
+    assert!(near(got, [r, g, b, 255], 4), "{got:?} ≠ {:?}", [r, g, b]);
+}
+
+/// Appearance of Black's Rich Black (`rich_black`, #394): pure CMYK black (black ink alone at
+/// 100%) shows as RGB black, painted with Normal and with Multiply; a rich black, a black tint and placed images show as they do without it.
+#[test]
+fn rich_black_shows_black_ink_alone_as_rgb_black() {
+    let k = |k| Color::cmyk(0.0, 0.0, 0.0, k);
+    let centre_with = |d: &Document, rich_black| {
+        let opts = RenderOptions { background: Some([255; 4]), skip_templates: true, rich_black, ..Default::default() };
+        Renderer::new().render_region_with(d, d.artboards[0].rect, 1.0, &opts).pixel(10, 10)
+    };
+    for blend in [Blend::Normal, Blend::Multiply] {
+        let black = doc(ColorMode::Cmyk, None, k(1.0), blend, 1.0);
+        let accurate = centre_with(&black, false);
+        assert!(near(accurate, shown([0.0, 0.0, 0.0, 1.0]), 1) && accurate[0] > 10, "{blend:?}: accurate {accurate:?}");
+        assert_eq!(centre_with(&black, true), [0, 0, 0, 255], "{blend:?}: rich");
+        for c in [Color::cmyk(0.6, 0.4, 0.4, 1.0), k(0.5)] {
+            let d = doc(ColorMode::Cmyk, None, c, blend, 1.0);
+            assert_eq!(centre_with(&d, true), centre_with(&d, false), "{blend:?}: {c:?}");
+        }
+    }
+    let mut d = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+    let img = image::RgbaImage::from_pixel(20, 20, image::Rgba([255, 0, 0, 255]));
+    let mut png = vec![];
+    {
+        let __dyn: image::DynamicImage = img.into();
+        let (__w, __h) = (__dyn.width(), __dyn.height());
+        let (__layout, __sample, __raw) = match __dyn {
+            image::DynamicImage::ImageLuma8(b) => (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLumaA8(b) => (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgb8(b) => (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgba8(b) => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLuma16(b) => (
+                craft_image_codecs::ChannelLayout::Gray,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageLumaA16(b) => (
+                craft_image_codecs::ChannelLayout::GrayA,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgb16(b) => (
+                craft_image_codecs::ChannelLayout::Rgb,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgba16(b) => (
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            other => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, other.into_rgba8().into_raw()),
+        };
+        let __cimg = craft_image_codecs::Image::from_raw(__w, __h, __layout, __sample, __raw).unwrap();
+        craft_image_codecs::encode(&__cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
+            .map(|__b| png.extend_from_slice(&__b))
+    }
+    .unwrap();
+    d.images.insert("red".into(), ImageBlob::new("image/png", png));
+    let im = ImageObject { key: "red".into(), width: 20, height: 20, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+    let n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    add(&mut d, n);
+    assert_eq!(centre_with(&d, true), centre_with(&d, false), "an image shows as it is");
+}
+
+/// An overprinting stroke in the colour of the fill under it shows no darker band in Overprint
+/// Preview: the same ink printed over itself is that ink (#2415). Multiply would square the colour.
+#[test]
+fn overprint_of_the_same_colour_shows_no_darker_band() {
+    for (mode, c) in [(ColorMode::Rgb, Color::rgb(0.0, 0.55, 0.29)), (ColorMode::Cmyk, Color::cmyk(0.85, 0.0, 1.0, 0.0))] {
+        let mut d = Document::new_with_mode(40.0, 40.0, mode);
+        let mut n =
+            Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), Appearance::basic(Paint::solid(c), Paint::solid(c), 8.0));
+        for it in &mut n.appearance.items {
+            *it.overprint_mut() = true;
+        }
+        add(&mut d, n);
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), overprint_preview: true, ..Default::default() };
+        let r = Renderer::new().render_region_with(&d, d.artboards[0].rect, 1.0, &opts);
+        // (20, 20) is fill only; (12, 20) lies in the stroke's inner half, over the fill.
+        assert!(near(r.pixel(12, 20), r.pixel(20, 20), 2), "{mode:?}: {:?} vs {:?}", r.pixel(12, 20), r.pixel(20, 20));
+    }
+}
+
+/// Every pass must expand the same symbols, including the last instance that fits and the
+/// first that does not. Start near the production limit without allocating millions of nodes.
+#[test]
+fn ink_passes_give_symbols_independent_budgets() {
+    for rich_black in [false, true] {
+        let mut d = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+        let art = rect(&mut d, Rect::new(0.0, 0.0, 8.0, 8.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Black".into(), art: Arc::new(art) });
+        for x in [0.0, 10.0] {
+            let n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Black".into(), xf: Affine::translate((x, 0.0)) });
+            add(&mut d, n);
+        }
+        crate::renderer::SYMBOL_START.set(vectorcraft_doc::MAX_SYMBOL_NODES - 1);
+        let got = Renderer::new().render(&d, 20, 20, Affine::IDENTITY, &RenderOptions { rich_black, ..Default::default() });
+        crate::renderer::SYMBOL_START.set(0);
+        let want = if rich_black { [0, 0, 0, 255] } else { shown([0.0, 0.0, 0.0, 1.0]) };
+        assert!(near(got.pixel(4, 4), want, 1), "last fitting instance: {:?} vs {want:?}", got.pixel(4, 4));
+        assert_eq!(got.pixel(14, 4), [0; 4], "over-budget instance is skipped on every plane");
+    }
+}
+
+fn black_image(d: &mut Document) -> Node {
+    let inks = vectorcraft_doc::cmyk::Inks::new(20, 20, [0, 0, 0, 255].repeat(400)).unwrap();
+    d.images.insert("black".into(), ImageBlob::cmyk_tiff(&inks).unwrap());
+    Node::new(
+        d.alloc_id(),
+        NodeKind::Image(Box::new(ImageObject {
+            key: "black".into(),
+            width: 20,
+            height: 20,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    )
+}
+
+#[test]
+fn rich_black_preserves_native_image_black_and_visible_vector_coverage() {
+    for (image_on_top, opacity, clipped, blend) in [
+        (true, 1.0, false, Blend::Normal),
+        (false, 1.0, false, Blend::Normal),
+        (true, 0.5, false, Blend::Normal),
+        (true, 1.0, true, Blend::Normal),
+        (false, 1.0, false, Blend::Multiply),
+        (false, 1.0, false, Blend::Screen),
+    ] {
+        let mut d = Document::new_with_mode(40.0, 20.0, ColorMode::Cmyk);
+        let mut image = black_image(&mut d);
+        image.opacity = opacity;
+        if clipped {
+            let clip = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 20.0), Color::WHITE);
+            image = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(image)], clip: true });
+        }
+        let mut vector = rect(&mut d, Rect::new(10.0, 0.0, 30.0, 20.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+        vector.blend = blend;
+        let nodes = if image_on_top { [vector, image] } else { [image, vector] };
+        for n in nodes {
+            add(&mut d, n);
+        }
+        let opts = RenderOptions { rich_black: true, image_mips: true, ..Default::default() };
+        let off = RenderOptions { rich_black: false, ..opts.clone() };
+        let mut r = Renderer::new();
+        let accurate = r.render(&d, 40, 20, Affine::IDENTITY, &off);
+        let rich = r.render(&d, 40, 20, Affine::IDENTITY, &opts);
+        assert_eq!(rich.pixel(5, 10), accurate.pixel(5, 10), "image alone");
+        assert_eq!(rich.pixel(25, 10), [0, 0, 0, 255], "vector alone");
+        let weight = if clipped {
+            0.0
+        } else if image_on_top {
+            opacity
+        } else if blend == Blend::Screen {
+            1.0
+        } else {
+            0.0
+        };
+        let mut want = accurate.pixel(15, 10);
+        for c in &mut want[..3] {
+            *c = (f32::from(*c) * weight).round() as u8;
+        }
+        assert!(near(rich.pixel(15, 10), want, 2), "{image_on_top} {opacity} {clipped} {blend:?}: {:?} vs {want:?}", rich.pixel(15, 10));
+        // Reusing image and geometry caches after a fractional pan must match a fresh frame.
+        let view = Affine::translate((0.25, 0.5));
+        let panned = r.render(&d, 40, 20, view, &opts);
+        let fresh = Renderer::new().render(&d, 40, 20, view, &opts);
+        assert_eq!(panned.pixels, fresh.pixels, "cached pan");
+        assert_eq!(r.render(&d, 40, 20, Affine::IDENTITY, &off).pixels, accurate.pixels, "toggle off");
+    }
+}
+
+#[test]
+fn final_node_previews_show_the_same_inks_as_the_canvas() {
+    for mode in [ColorMode::Cmyk, ColorMode::Rgb] {
+        for (color, rich_black) in [(Color::gray(0.9), false), (Color::gray(1.0), true), (Color::cmyk(0.0, 0.0, 0.0, 1.0), true)] {
+            let mut d = Document::new_with_mode(20.0, 20.0, mode);
+            let n = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), color);
+            let id = n.id;
+            add(&mut d, n);
+            let opts = RenderOptions { rich_black, ..Default::default() };
+            let mut r = Renderer::new();
+            let canvas = r.render(&d, 20, 20, Affine::IDENTITY, &opts);
+            if rich_black {
+                assert_eq!(canvas.pixel(10, 10), [0, 0, 0, 255], "pure black vector ink");
+            }
+            let thumbnail = r.render_thumbnail_with(&d, id, 20, &opts).unwrap();
+            assert_eq!(thumbnail.pixel(10, 10), canvas.pixel(10, 10), "{mode:?} {color:?}");
+            let n = d.node(id).unwrap();
+            let node = r.render_node_with(&d, &Arc::new(n.clone()), 20, 20, Affine::IDENTITY, &opts).unwrap();
+            assert_eq!(node.pixels, canvas.pixels, "node preview");
+            let background = RenderOptions { background: Some([20, 40, 80, 255]), ..opts.clone() };
+            assert_eq!(
+                r.render_node_with(&d, &Arc::new(n.clone()), 20, 20, Affine::IDENTITY, &background).unwrap().pixels,
+                node.pixels,
+                "node previews ignore canvas backgrounds"
+            );
+            let words = r.render_node_thumbnail_words_with(&d, n, 20, None, &opts).unwrap();
+            assert_eq!(bytemuck::cast_slice::<u32, u8>(&words.pixels), thumbnail.pixels);
+            assert!(r.render_thumbnail(&d, NodeId(u64::MAX), 20).is_none(), "missing node");
+            let empty = Node::new(d.alloc_id(), NodeKind::Group { children: vec![], clip: false });
+            assert!(r.render_node_thumbnail(&d, &empty, 20, None).is_none(), "no artwork bounds");
+        }
+    }
+}
+
+#[test]
+fn rich_black_coverage_stays_with_its_pixels_across_composition_bands() {
+    let mut d = Document::new_with_mode(40.0, 20.0, ColorMode::Cmyk);
+    let image = black_image(&mut d);
+    add(&mut d, image);
+    let vector = rect(&mut d, Rect::new(20.0, 0.0, 40.0, 20.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    add(&mut d, vector);
+    let opts = RenderOptions { rich_black: true, ..Default::default() };
+    let render = |threads| {
+        let mut r = Renderer::new();
+        r.threads = threads;
+        let image = r.render(&d, 1200, 600, Affine::scale(30.0), &opts);
+        (image, r.stats.ink_threads)
+    };
+    let (single, _) = render(0);
+    let (parallel, used) = render(3);
+    assert!(used > 1, "the coverage spans multiple composition bands");
+    assert!(parallel.pixels == single.pixels, "band offsets preserve source coverage");
+    assert_eq!(parallel.pixel(900, 500), [0, 0, 0, 255]);
+    assert!(parallel.pixel(300, 500)[0] > 0, "image black is profile-colored in later bands too");
+}
+
+#[test]
+fn rich_black_keeps_raw_inks_and_preserved_proof_numbers() {
+    let d = doc(ColorMode::Cmyk, None, Color::cmyk(0.0, 0.0, 0.0, 1.0), Blend::Normal, 1.0);
+    let rich = RenderOptions { rich_black: true, ..Default::default() };
+    let off = RenderOptions { rich_black: false, ..rich.clone() };
+    let mut r = Renderer::new();
+    assert_eq!(r.render_region_inks(&d, d.artboards[0].rect, 1.0, &rich), r.render_region_inks(&d, d.artboards[0].rect, 1.0, &off));
+    let proof = vectorcraft_color::cms::ProofSetup {
+        target: vectorcraft_color::cms::ProofTarget::WorkingCmyk,
+        preserve_numbers: true,
+        simulate_black: true,
+        ..Default::default()
+    };
+    let rich = RenderOptions { proof: Some(proof), ..rich };
+    let off = RenderOptions { rich_black: false, ..rich.clone() };
+    assert_eq!(r.render(&d, 20, 20, Affine::IDENTITY, &rich).pixels, r.render(&d, 20, 20, Affine::IDENTITY, &off).pixels);
+}
+
+#[test]
+fn native_black_image_thumbnails_keep_their_profile_black() {
+    let mut d = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+    let n = black_image(&mut d);
+    let id = n.id;
+    add(&mut d, n);
+    let opts = RenderOptions { rich_black: true, ..Default::default() };
+    let mut r = Renderer::new();
+    let canvas = r.render(&d, 20, 20, Affine::IDENTITY, &opts);
+    let thumbnail = r.render_thumbnail_with(&d, id, 20, &opts).unwrap();
+    assert_eq!(thumbnail.pixel(10, 10), canvas.pixel(10, 10));
+    assert!(thumbnail.pixel(10, 10)[0] > 0);
+}
+
+#[test]
+fn masked_group_opacity_preserves_visible_vector_black_coverage() {
+    for isolated in [false, true] {
+        let mut d = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+        let vector = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+        add(&mut d, vector);
+        let image = black_image(&mut d);
+        let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(image)], clip: false });
+        group.opacity = 0.5;
+        group.isolate = isolated;
+        let mask = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), Color::gray(0.5));
+        group.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        add(&mut d, group);
+        let mut r = Renderer::new();
+        let off = r.render(&d, 20, 20, Affine::IDENTITY, &RenderOptions::default());
+        let on = r.render(&d, 20, 20, Affine::IDENTITY, &RenderOptions { rich_black: true, ..Default::default() });
+        let mut want = off.pixel(10, 10);
+        for channel in &mut want[..3] {
+            *channel = (f32::from(*channel) * 0.25).round() as u8;
+        }
+        assert!(near(on.pixel(10, 10), want, 2), "isolated={isolated}: {:?} vs {want:?}", on.pixel(10, 10));
+    }
+}
+
+#[test]
+fn pattern_caches_keep_vector_and_image_black_coverage_separate() {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+
+    for image in [false, true] {
+        let mut d = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+        let tile = if image { black_image(&mut d) } else { rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), Color::cmyk(0.0, 0.0, 0.0, 1.0)) };
+        let mut pattern = PatternDef::new("Black tile", vec![Arc::new(tile)]);
+        pattern.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+        d.patterns.push(pattern);
+        let fill = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)),
+            Appearance::basic(pattern_paint("Black tile"), Paint::None, 0.0),
+        );
+        add(&mut d, fill);
+        let mut r = Renderer::new();
+        let off = r.render(&d, 20, 20, Affine::IDENTITY, &RenderOptions::default());
+        let opts = RenderOptions { rich_black: true, ..Default::default() };
+        let cold = r.render(&d, 20, 20, Affine::IDENTITY, &opts);
+        let warm = r.render(&d, 20, 20, Affine::IDENTITY, &opts);
+        assert_eq!(cold.pixels, warm.pixels, "cached coverage keeps its source");
+        if image {
+            assert_eq!(warm.pixel(10, 10), off.pixel(10, 10), "image tile stays profile-colored");
+        } else {
+            assert_eq!(warm.pixel(10, 10), [0, 0, 0, 255], "vector tile uses rich black");
+            assert_ne!(warm.pixel(10, 10), off.pixel(10, 10));
+        }
+        d.patterns.clear();
+        let missing = r.render(&d, 20, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+        let fallback = Renderer::new().render(&d, 20, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+        assert_eq!(missing, fallback, "a missing resource uses its fallback after a cached frame");
+        assert_ne!(missing, warm.pixel(10, 10), "a missing pattern cannot reuse the cached tile");
+    }
+}
+
+/// Ink-plane thumbnails keep both effect rasters between draws and retire art no longer drawn.
+/// Includes the first ink render's display conversion table setup.
+#[test]
+fn thumbnail_ink_passes_share_the_effect_cache_lifetime() {
+    for mode in [ColorMode::Cmyk, ColorMode::Rgb] {
+        let mut d = doc(mode, None, Color::gray(0.9), Blend::Normal, 0.5);
+        let mut child = (**d.layers[0].children().unwrap().first().unwrap()).clone();
+        child.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "blur.gaussian".into(),
+            params: serde_json::json!({"radius": 1}),
+            visible: true,
+        });
+        let group = Node::group(d.alloc_id(), vec![Arc::new(child)]);
+        let mut r = Renderer::new();
+        let draw = |r: &mut Renderer| r.render_node_thumbnail(&d, &group, 32, Some([255; 4])).unwrap().pixels;
+        let cold = draw(&mut r);
+        let images: Vec<_> = r.pixel_fx.values().map(|e| e.image.clone()).collect();
+        assert!(!images.is_empty(), "the child has a cached effect");
+        let before = crate::fx::RASTERIZED.get();
+        assert_eq!(draw(&mut r), cold, "a warm thumbnail keeps its appearance");
+        assert_eq!(crate::fx::RASTERIZED.get(), before, "neither plane rebuilds the child's effect");
+        assert!(images.iter().all(|image| r.pixel_fx.values().any(|e| Arc::ptr_eq(image, &e.image))));
+        let empty = Node::group(d.alloc_id(), Vec::new());
+        let blank = r.render_node(&d, &Arc::new(empty), 32, 32, Affine::IDENTITY).unwrap();
+        assert!(!blank.pixels.is_empty(), "an empty scene still returns its pixel buffer");
+        assert!(blank.pixels.iter().all(|b| *b == 0), "missing art cannot reuse cached pixels");
+        assert!(r.pixel_fx.is_empty(), "unused planes leave together");
+    }
+}
+
+/// Empty margins preserve the requested paper in premultiplied screen bytes, at every alpha.
+/// Includes the first ink render's display conversion table setup.
+#[test]
+fn thumbnail_margins_preserve_translucent_paper() {
+    let d = doc(ColorMode::Cmyk, None, Color::gray(0.9), Blend::Normal, 0.5);
+    let n = &d.layers[0].children().unwrap()[0];
+    for alpha in [0, 128, 255] {
+        let bg = [255, 17, 31, alpha];
+        let mut expected = [0; 4];
+        crate::renderer::over_background(&mut expected, bg);
+        for supersample in [false, true] {
+            let opts = RenderOptions { supersample, ..Default::default() };
+            let mut r = Renderer::new();
+            let thumb = r.render_node_thumbnail_with(&d, n, 32, Some(bg), &opts).unwrap();
+            let pixels = thumb.pixels.as_chunks::<4>().0;
+            assert_eq!(pixels[0], expected, "alpha={alpha}, supersample={supersample}");
+            assert_ne!(pixels[16 * thumb.width as usize + 16], expected, "art still paints over the paper");
+            let words = r.render_node_thumbnail_words_with(&d, n, 32, Some(bg), &opts).unwrap();
+            assert_eq!(bytemuck::cast_slice::<u32, u8>(&words.pixels), thumb.pixels);
+        }
+    }
+}

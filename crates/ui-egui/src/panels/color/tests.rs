@@ -1,0 +1,846 @@
+use super::*;
+use vectorcraft_engine::Session;
+
+#[test]
+fn create_new_swatch_requires_a_drawing_but_copy_color_remains_available() {
+    let enabled = |app: &VectorcraftApp, command| {
+        let mut states = CommandStates::new();
+        menu_states(app, &mut states);
+        states.get(&CommandRef::from(command)).is_some_and(|state| state.is_enabled())
+    };
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let new_swatch = CommandRef::from(ColorPanelCommand::NewSwatch).id;
+    for _ in 0..2 {
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.session.fill_active = true;
+        app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
+        assert!(enabled(&app, ColorPanelCommand::NewSwatch));
+        assert!(enabled(&app, ColorPanelCommand::CopyHex));
+        let before = app.session.active().unwrap().doc.swatches.len();
+        app.run(&new_swatch, json!({})).unwrap();
+        assert_eq!(app.session.active().unwrap().doc.swatches.len(), before + 1);
+        app.session.execute("file.close", &json!({"index": 0})).unwrap();
+        assert!(enabled(&app, ColorPanelCommand::CopyHex));
+        assert!(!enabled(&app, ColorPanelCommand::NewSwatch));
+        assert!(app.run(&new_swatch, json!({})).is_err());
+    }
+}
+
+fn app() -> VectorcraftApp {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    app
+}
+
+fn paints_hex(app: &VectorcraftApp) -> (String, String) {
+    let (f, s) = crate::panels::current_paints(app);
+    (f.color().map(|c| c.to_hex()).unwrap_or_default(), s.color().map(|c| c.to_hex()).unwrap_or_default())
+}
+
+/// The fill's R, G and B from 0 to 1.
+fn fill_rgb(app: &VectorcraftApp) -> [f32; 3] {
+    working_rgb(&crate::panels::current_paints(app).0.color().expect("a solid fill"))
+}
+
+/// The mode the panel shows for the current target.
+fn shown_mode(app: &VectorcraftApp) -> Option<ColorPanelMode> {
+    match shown(app, &target_now(app)) {
+        ColorPanelShown::Mode(m) => Some(m),
+        _ => None,
+    }
+}
+
+/// In a CMYK document the sliders keep the model picked in the panel for a gradient stop and a
+/// freeform point, as they do for a solid fill.
+#[test]
+fn a_gradient_stop_and_a_freeform_point_keep_the_panels_model_in_a_cmyk_document() {
+    let mut app = app();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    let stops = json!([{"offset": 0, "color": {"c": 0, "m": 0, "y": 0, "k": 0}}, {"offset": 1, "color": {"c": 0, "m": 100, "y": 100, "k": 0}}]);
+    app.run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
+    app.select_tool("gradient");
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let orange = Color::rgb8(255, 128, 0);
+    let tgt = target_with(&app, false);
+    apply(&mut app, &tgt, orange, Live::Released, false);
+    let Paint::Gradient(g) = crate::panels::current_paints(&app).0 else { panic!("still a gradient") };
+    assert_eq!(g.gradient.stops[1].color, orange);
+    app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+    let tgt = target_with(&app, false);
+    assert!(matches!(tgt, Target::Point { index: 0, .. }), "a freeform point is the target");
+    apply(&mut app, &tgt, orange, Live::Released, false);
+    let Paint::Gradient(g) = crate::panels::current_paints(&app).0 else { panic!("still a gradient") };
+    assert_eq!(g.freeform.map(|f| f.points[0].color), Some(orange));
+}
+
+/// With nothing selected, a freeform gradient fill is the default for new art: the panel edits its stops, since it
+/// lies on no object.
+#[test]
+fn a_freeform_default_paints_stop_is_the_target() {
+    let mut app = app();
+    app.session.fill_active = true;
+    app.run("select.set", json!({"ids": []})).unwrap();
+    app.run("paint.setFill", json!({"gradient": {"kind": "freeform"}})).unwrap();
+    let tgt = target_with(&app, false);
+    assert!(matches!(tgt, Target::Stop { index: 0, .. }), "a stop is the target");
+    apply(&mut app, &tgt, Color::rgb8(255, 128, 0), Live::Released, false);
+    let Paint::Gradient(g) = crate::panels::current_paints(&app).0 else { panic!("still a gradient") };
+    assert_eq!(g.gradient.stops[0].color, Color::rgb8(255, 128, 0));
+}
+
+/// In a CMYK document the menu's Create New Swatch saves the color the panel shows in that color's
+/// model: an RGB object gives an RGB swatch, and CMYK, gray and spot colors give swatches of their
+/// own colors.
+#[test]
+fn create_new_swatch_keeps_the_shown_colors_model_in_a_cmyk_document() {
+    let mut app = app();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    app.run("swatch.new", json!({"name": "Ink", "color": {"c": 0, "m": 60, "y": 90, "k": 0}, "spot": true})).unwrap();
+    let newest = |app: &VectorcraftApp| app.session.doc().unwrap().doc.swatches.last().cloned().expect("a swatch");
+    let ink = app.session.doc().unwrap().doc.swatch("Ink").and_then(|w| w.paint.color()).unwrap();
+    for (fill, model) in [
+        (json!({"color": "#336699", "keepModel": true}), vectorcraft_color::cms::Model::Rgb),
+        (json!({"color": {"c": 10, "m": 20, "y": 30, "k": 5}}), vectorcraft_color::cms::Model::Cmyk),
+        (json!({"color": {"gray": 0.4}}), vectorcraft_color::cms::Model::Gray),
+        (json!({"swatch": "Ink"}), ink.model()),
+    ] {
+        app.run("paint.setFill", fill.clone()).unwrap();
+        let shown = crate::panels::current_paints(&app).0.color().expect("a solid fill");
+        assert_eq!(shown.model(), model, "{fill}");
+        let count = app.session.doc().unwrap().doc.swatches.len();
+        let tgt = target_now(&app);
+        carry_out(&mut app, &tgt, ColorPanelAction::NewSwatch).unwrap();
+        assert_eq!(app.session.doc().unwrap().doc.swatches.len(), count + 1, "{fill}: one new swatch");
+        let w = newest(&app);
+        assert_eq!(w.paint.color(), Some(shown), "{fill}: the swatch has the shown color, {}", w.name);
+    }
+}
+
+#[test]
+fn a_color_panel_recent_chip_reapplies_its_cmyk_inks() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+    app.run("paint.setFill", json!({"color": {"c": 25, "m": 75, "y": 50, "k": 12.5}})).unwrap();
+    let ink = target_now(&app).color().unwrap();
+    assert_eq!(ink, Color::cmyk(0.25, 0.75, 0.5, 0.125));
+    app.run("paint.setFill", json!({"color": "#235bb0", "keepModel": true})).unwrap();
+    let rgb = target_now(&app).color().unwrap();
+    let receiver = app.run("shape.rectangle", json!({"x": 80, "y": 10, "width": 50, "height": 50})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [receiver]})).unwrap();
+    app.run("paint.setFill", json!({"color": {"c": 0, "m": 0, "y": 0, "k": 0}})).unwrap();
+    assert_ne!(target_now(&app).color(), Some(ink));
+
+    let mut panel = Panel::new(app, show);
+    panel.click("C 25% M 75% Y 50% K 13%");
+    assert_eq!(target_now(&panel.app()).color(), Some(ink));
+    assert_eq!(shown_mode(&panel.app()), Some(ColorPanelMode::CmykSliders));
+    panel.click(&srgba(&rgb).to_hex());
+    assert_eq!(target_now(&panel.app()).color(), Some(rgb));
+}
+
+/// A Lab recent chip sets its own L*a*b* values, also for a color outside sRGB, on selected art's fill and stroke and on
+/// the next object's paint.
+#[test]
+fn a_color_panel_recent_chip_reapplies_its_lab_values() {
+    use crate::tests::panel_harness::Panel;
+
+    let inside = Color::lab(51.0, 20.0, -25.0);
+    let outside = Color::lab(65.0, 90.0, -75.0);
+    for (selected, fill) in [(true, true), (true, false), (false, true), (false, false)] {
+        let case = format!("selected: {selected}, fill: {fill}");
+        let mut app = app();
+        if !selected {
+            app.run("select.none", json!({})).unwrap();
+        }
+        app.run("paint.toggleActive", json!({"fill": fill})).unwrap();
+        let cmd = if fill { "paint.setFill" } else { "paint.setStroke" };
+        for lab in [inside, outside] {
+            app.run(cmd, json!({"color": color_json(&lab)})).unwrap();
+            assert_eq!(target_now(&app).color(), Some(lab), "{case}");
+        }
+        app.run(cmd, json!({"color": "#22aa55", "keepModel": true})).unwrap();
+        assert_eq!(shown_mode(&app), Some(ColorPanelMode::RgbSliders), "{case}");
+
+        let mut panel = Panel::new(app, show);
+        for lab in [inside, outside] {
+            panel.click(&crate::panels::libraries::own_value(&lab));
+            assert_eq!(target_now(&panel.app()).color(), Some(lab), "{case}");
+            assert_eq!(shown_mode(&panel.app()), Some(ColorPanelMode::LabSliders), "{case}");
+        }
+    }
+}
+
+/// Each Recent Colors chip of the Color and Swatches panels is named by its color's values in the color's own model, and
+/// hovering it shows them: hex only for an RGB color (#11408).
+#[test]
+fn a_recent_chip_shows_its_color_in_its_own_model() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    for (name, show) in [("Color", show as fn(&mut VectorcraftApp, &mut Ui)), ("Swatches", crate::panels::swatches::show)] {
+        let mut app = app();
+        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        app.run("select.none", json!({})).unwrap();
+        app.session.recent_colors.clear();
+        let colors = [Color::rgb8(35, 91, 176), Color::Gray { k: 0.4 }, Color::lab(52.0, 70.0, -30.0), Color::cmyk(0.0, 1.0, 0.0, 0.0)];
+        for color in colors {
+            app.run("paint.setFill", json!({"color": color_json(&color), "keepModel": true})).unwrap();
+        }
+        assert_eq!(app.session.recent_colors.iter().copied().rev().collect::<Vec<_>>(), colors, "{name}: the stored colors");
+
+        let mut panel = Panel::new(app, show);
+        for value in ["C 0% M 100% Y 0% K 0%", "K 40%", "L 52 a 70 b -30", "#235bb0"] {
+            panel.frame();
+            assert!(panel.shows_role(value, Role::LIST_BOX_OPTION), "{name}: a chip named {value}");
+            assert!(panel.painted(value).is_empty(), "{name}: {value} is not painted before the chip is hovered");
+            panel.hover(value);
+            panel.advance(2.0);
+            panel.frame();
+            panel.frame();
+            assert!(!panel.painted(value).is_empty(), "{name}: the tooltip shows {value}");
+        }
+    }
+}
+
+/// A gray recent chip clicked in the RGB sliders sets its sRGB and keeps the RGB sliders (#11407).
+#[test]
+fn a_gray_recent_chip_keeps_the_rgb_sliders() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+    app.run("paint.setFill", json!({"color": {"gray": 40}})).unwrap();
+    let gray = target_now(&app).color().unwrap();
+    assert!(matches!(gray, Color::Gray { .. }), "{gray:?}");
+    let receiver = app.run("shape.rectangle", json!({"x": 80, "y": 10, "width": 50, "height": 50})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [receiver]})).unwrap();
+    app.run("paint.setFill", json!({"color": "#cc3344", "keepModel": true})).unwrap();
+    app.ui.color_panel.mode = ColorPanelMode::RgbSliders;
+    assert_eq!(shown_mode(&app), Some(ColorPanelMode::RgbSliders));
+
+    let mut panel = Panel::new(app, show);
+    panel.click("K 40%");
+    assert!(matches!(target_now(&panel.app()).color(), Some(Color::Rgb { .. })), "{:?}", target_now(&panel.app()).color());
+    assert_eq!(shown_mode(&panel.app()), Some(ColorPanelMode::RgbSliders));
+}
+
+#[test]
+fn the_mode_follows_the_colours_model() {
+    let mut app = app();
+    app.ui.color_panel.mode = ColorPanelMode::RgbSliders;
+    app.run("paint.setFill", json!({"color": {"c": 0.1, "m": 0.2, "y": 0.3, "k": 0.4}})).unwrap();
+    assert_eq!(shown_mode(&app), Some(ColorPanelMode::CmykSliders), "a CMYK colour shows CMYK");
+    app.run("paint.setFill", json!({"color": {"gray": 0.5}})).unwrap();
+    assert_eq!(shown_mode(&app), Some(ColorPanelMode::GrayscaleSlider));
+    app.run("paint.setFill", json!({"color": "#336699", "keepModel": true})).unwrap();
+    app.ui.color_panel.mode = ColorPanelMode::HsbSliders;
+    assert_eq!(shown_mode(&app), Some(ColorPanelMode::HsbSliders), "HSB is remembered for RGB colours");
+    app.ui.color_panel.mode = ColorPanelMode::CmykSliders;
+    assert_eq!(shown_mode(&app), Some(ColorPanelMode::RgbSliders), "the stored mode wins only when it holds the colour");
+    app.ui.color_panel.mode = ColorPanelMode::HueCube;
+    assert_eq!(shown_mode(&app), Some(ColorPanelMode::RgbSliders), "a mode off the menu is none picked");
+    app.run("select.none", json!({})).unwrap();
+    app.ui.color_panel.mode = ColorPanelMode::CmykSliders;
+    assert_eq!(shown_mode(&app), Some(ColorPanelMode::CmykSliders), "new art shows the mode picked last");
+}
+
+#[test]
+fn web_safe_sliders_keep_the_color_picked_on_the_spectrum() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    for selected in [true, false] {
+        for fill in [true, false] {
+            let mut picked = Vec::new();
+            for mode in ["rgb", "websafe"] {
+                let mut app = app();
+                if !selected {
+                    app.run("select.none", json!({})).unwrap();
+                }
+                app.run("paint.setFill", json!({"color": "#224466", "keepModel": true})).unwrap();
+                app.run("paint.setStroke", json!({"color": "#aa5522", "keepModel": true})).unwrap();
+                app.run("paint.toggleActive", json!({"fill": fill})).unwrap();
+                app.run("ui.colorPanel", json!({"mode": mode})).unwrap();
+                let before = paints_hex(&app);
+                let mut panel = Panel::new(app, show);
+                let bar = panel.part_rect_role("Color Ramp", Role::GROUP, craft::behavior::PartKey::new("bar")).unwrap();
+                let from = bar.lerp_inside(egui::vec2(0.31, 0.57));
+                let to = bar.lerp_inside(egui::vec2(0.37, 0.64));
+                panel.drag_between(from, to, egui::Modifiers::NONE);
+                let after = paints_hex(&panel.app());
+                assert_ne!(after, before, "the spectrum drag changes the active paint");
+                if fill {
+                    assert_eq!(after.1, before.1);
+                    picked.push(after.0);
+                } else {
+                    assert_eq!(after.0, before.0);
+                    picked.push(after.1);
+                }
+                if mode == "websafe" {
+                    assert_eq!(shown_mode(&panel.app()), Some(ColorPanelMode::WebColorSliders));
+                }
+            }
+            let snapped = convert_to(ColorPanelMode::WebColorSliders, &Color::from_hex(&picked[0]).unwrap()).to_hex();
+            assert_ne!(picked[0], snapped, "the spectrum pick is outside the web-safe grid");
+            assert_eq!(picked[0], picked[1], "both slider modes preserve the same spectrum pick");
+        }
+    }
+}
+
+/// #11407: a spectrum pick (sRGB, no model values) on a selected object keeps the CMYK sliders the panel shows: the
+/// colour goes in as CMYK, so the sliders stay. In RGB sliders the same pick stays RGB.
+#[test]
+fn a_spectrum_pick_keeps_the_shown_cmyk_sliders() {
+    let mut app = app();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    app.run("paint.setFill", json!({"color": {"c": 0, "m": 100, "y": 0, "k": 0}})).unwrap();
+    app.ui.color_panel.mode = ColorPanelMode::CmykSliders;
+    assert_eq!(shown_mode(&app), Some(ColorPanelMode::CmykSliders));
+    let spectrum = PickedColor::rgb(Srgba::rgb(0.2, 0.7, 0.3));
+    let tgt = target_now(&app);
+    let picked = picked_in(&app, shown_mode(&app), &spectrum);
+    choose(&mut app, &tgt, picked, Live::Released, false);
+    assert!(matches!(crate::panels::current_paints(&app).0.color(), Some(Color::Cmyk { .. })), "the pick goes in as CMYK");
+    assert_eq!(shown_mode(&app), Some(ColorPanelMode::CmykSliders), "the sliders stay CMYK");
+    // RGB sliders: the pick stays RGB.
+    app.ui.color_panel.mode = ColorPanelMode::RgbSliders;
+    app.run("paint.setFill", json!({"color": "#336699", "keepModel": true})).unwrap();
+    let tgt = target_now(&app);
+    let picked = picked_in(&app, shown_mode(&app), &spectrum);
+    choose(&mut app, &tgt, picked, Live::Released, false);
+    assert!(matches!(crate::panels::current_paints(&app).0.color(), Some(Color::Rgb { .. })), "RGB sliders keep RGB");
+    // Web Safe RGB sliders: the pick stays as picked, not snapped to a web-safe colour.
+    app.ui.color_panel.mode = ColorPanelMode::WebColorSliders;
+    assert_eq!(shown_mode(&app), Some(ColorPanelMode::WebColorSliders));
+    assert_eq!(picked_in(&app, shown_mode(&app), &spectrum), picked_color(&spectrum), "a Web Safe pick keeps its colour");
+    // Grayscale sliders: a coloured pick keeps its colour rather than turning gray.
+    app.ui.color_panel.mode = ColorPanelMode::GrayscaleSlider;
+    assert_eq!(picked_in(&app, Some(ColorPanelMode::GrayscaleSlider), &spectrum), picked_color(&spectrum), "a Grayscale pick keeps its colour");
+}
+
+/// #1675: the mode picked last is kept with the UI state, which the app saves with its
+/// preferences. The old four-key `ui` table still reads, and a saved value that isn't a menu mode
+/// reads as none, with the rest of the state still loading.
+#[test]
+fn the_picked_mode_comes_back_after_a_restart() {
+    let read = |v: Value| legacy_panel_state(v.as_object().unwrap());
+    let old = read(json!({"color_mode": "websafe", "color_hide_options": true, "color_show_recent_colors": false, "color_rgb_percent": true}));
+    assert_eq!(picked_mode(old.mode), Some(ColorPanelMode::WebColorSliders));
+    assert!(old.hide_options && !old.recent_colors && old.rgb_percent);
+    for (id, mode) in MODE_IDS {
+        assert_eq!(picked_mode(read(json!({"color_mode": id})).mode), Some(mode), "{id}");
+    }
+    for v in [json!("lab"), json!("CMYK"), json!(3), Value::Null] {
+        assert_eq!(picked_mode(read(json!({"color_mode": v})).mode), None, "{v}");
+    }
+    for v in [json!(7), json!("hide"), Value::Null] {
+        let s = read(json!({"color_hide_options": v, "color_show_recent_colors": v, "color_rgb_percent": v}));
+        assert!(!s.hide_options && s.recent_colors && !s.rgb_percent, "{v}");
+    }
+    assert_eq!(read(json!({})), ColorPanelState::default());
+    // The new section reads leniently too: junk gives the default and never fails.
+    let mut app = app();
+    app.run("ui.colorPanel", json!({"mode": "cmyk", "options": false})).unwrap();
+    let saved = serde_json::to_value(app.ui.color_panel).unwrap();
+    assert_eq!(deserialize_panel_state(saved).unwrap(), app.ui.color_panel);
+    for v in [json!(7), json!("hide"), json!({"hideOptions": "yes"}), Value::Null] {
+        assert_eq!(deserialize_panel_state(v).unwrap(), ColorPanelState::default());
+    }
+    assert!(deserialize_lenient_bool(json!(true)).unwrap());
+    assert!(!deserialize_lenient_bool(json!("yes")).unwrap());
+}
+
+#[test]
+fn lab_colours_show_lab_sliders_with_signed_ranges() {
+    let lab = Color::lab(50.0, -20.0, 30.0);
+    let v = model_values(&lab);
+    assert_eq!((v.model, v.values[..3].to_vec()), ("lab", vec![50.0, -20.0, 30.0]));
+    assert_eq!(color_of_values(&v), lab);
+    let mut wild = v;
+    wild.values[..3].copy_from_slice(&[150.0, -300.0, f32::NAN]);
+    assert_eq!(color_of_values(&wild), Color::lab(100.0, -128.0, 0.0), "clamped");
+    let mut app = app();
+    app.ui.color_panel.mode = ColorPanelMode::RgbSliders;
+    app.run("paint.setFill", json!({"color": {"l": 50, "a": -20, "b": 30}})).unwrap();
+    assert_eq!(shown_mode(&app), Some(ColorPanelMode::LabSliders));
+    assert!(picked_mode(ColorPanelMode::LabSliders).is_none(), "not a panel menu mode");
+}
+
+#[test]
+fn pure_blue_is_out_of_gamut_in_rgb() {
+    let app = app();
+    let g = gamut(&app);
+    let fix = g.nearest(Srgba::rgb(0.0, 0.0, 1.0)).expect("pure blue can't be printed");
+    assert!(!Color::rgb(fix.r, fix.g, fix.b).out_of_gamut(), "{fix:?}");
+    assert_eq!(g.nearest(Srgba::rgb(0.5, 0.5, 0.5)), None);
+}
+
+/// The gamut follows the active colour settings with no key: device CMYK has none to fall outside
+/// of, and the generic profile brings it back. Colour settings are process-wide, so it runs alone.
+#[test]
+fn gamut_follows_a_profile_change() {
+    const CHILD: &str = "VECTORCRAFT_TEST_GAMUT_PROFILE_CHANGE";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "panels::color::tests::gamut_follows_a_profile_change", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "isolated gamut test failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+    let app = app();
+    let g = gamut(&app);
+    let blue = Srgba::rgb(0.0, 0.0, 1.0);
+    let fix = g.nearest(blue);
+    assert!(fix.is_some(), "pure blue is out of the default CMYK gamut");
+    let set = |cmyk: &str| cms::set_active(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap();
+    set(cms::DEVICE_CMYK);
+    assert_eq!(g.nearest(blue), None, "the same gamut follows the new settings");
+    set(cms::GENERIC_CMYK);
+    assert_eq!(g.nearest(blue), fix);
+}
+
+/// The printable test reads the panel's display colors as display colors: a wide working RGB space gives the same
+/// verdict and the same nearest printable color as sRGB. Colour settings are process-wide, so it runs alone.
+#[test]
+fn gamut_reads_display_colors_in_a_wide_working_space() {
+    const CHILD: &str = "VECTORCRAFT_TEST_GAMUT_WIDE_WORKING_SPACE";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "panels::color::tests::gamut_reads_display_colors_in_a_wide_working_space", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "isolated gamut test failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+    let app = app();
+    let g = gamut(&app);
+    let colors = [Srgba::rgb(0.0, 0.6, 0.3), Srgba::rgb(0.8, 0.3, 0.1), Srgba::rgb(0.2, 0.4, 0.8), Srgba::rgb(0.0, 0.0, 1.0)];
+    let in_srgb: Vec<_> = colors.iter().map(|&c| g.nearest(c)).collect();
+    for profile in [cms::DISPLAY_P3, cms::PROPHOTO_RGB] {
+        cms::set_active(&cms::ColorSettings { rgb: profile.into(), ..Default::default() }).unwrap();
+        for (&c, srgb) in colors.iter().zip(&in_srgb) {
+            let wide = g.nearest(c);
+            assert_eq!(wide.is_some(), srgb.is_some(), "{profile}: {c:?} gives {wide:?}, sRGB {srgb:?}");
+            if let (Some(wide), Some(srgb)) = (wide, srgb) {
+                let off = [wide.r - srgb.r, wide.g - srgb.g, wide.b - srgb.b].map(f32::abs).into_iter().fold(0.0_f32, f32::max);
+                assert!(off < 2.0 / 255.0, "{profile}: {c:?} suggests {wide:?}, sRGB {srgb:?}");
+            }
+        }
+    }
+}
+
+/// After Undo of a step that moved the selected gradient stop past its neighbor, a picked color
+/// recolors that stop, not the neighbor at the index the step left selected.
+#[test]
+fn a_color_picked_after_undoing_a_stop_move_recolors_the_moved_stop() {
+    let mut app = app();
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.4, "color": "#808080"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.run("paint.setFill", json!({"gradient": {"stops": stops, "start": [10, 35], "end": [60, 35]}})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    // The 40 % stop moves to 80 %, past the 60 % stop, and stays selected at its new index.
+    let moved = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.8, "color": "#808080"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.run("paint.editGradient", json!({"stops": moved})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 2})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    let tgt = target_now(&app);
+    choose(&mut app, &tgt, Color::rgb8(255, 0, 0), Live::Released, false);
+    let Paint::Gradient(g) = crate::panels::current_paints(&app).0 else { panic!("still a gradient") };
+    let hexes: Vec<String> = g.gradient.stops.iter().map(|s| s.color.to_hex()).collect();
+    assert_eq!(hexes, ["#ffffff", "#ff0000", "#404040", "#000000"], "the 40 % stop takes the color");
+}
+
+/// What the panel reports runs the app's commands: a picked colour recolours the selected gradient
+/// stop and becomes the Color Guide's base, a recolour click recolours the stop in place, and a
+/// mode change converts the colour.
+#[test]
+fn color_panel_events_run_their_commands() {
+    let mut app = app();
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+    app.run("paint.setFill", json!({"gradient": {"stops": stops, "start": [10, 35], "end": [60, 35]}})).unwrap();
+    app.select_tool("gradient");
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let stop_hexes = |app: &VectorcraftApp| {
+        let Paint::Gradient(g) = crate::panels::current_paints(app).0 else { panic!("still a gradient") };
+        g.gradient.stops.iter().map(|s| s.color.to_hex()).collect::<Vec<String>>()
+    };
+    // A picked colour (a recent colour's click, a released pick).
+    let tgt = target_now(&app);
+    choose(&mut app, &tgt, Color::rgb8(255, 0, 0), Live::Released, false);
+    assert_eq!(stop_hexes(&app), ["#ffffff", "#ff0000"], "the stop, not the whole gradient");
+    assert_eq!(crate::panels::color_guide::base_color(&app).to_hex(), "#ff0000");
+    // A recolour click: Invert on the selected stop.
+    let tgt = target_now(&app);
+    recolor(&mut app, &tgt, true, false);
+    assert_eq!(stop_hexes(&app), ["#ffffff", "#00ffff"]);
+    // A mode change converts the colour.
+    app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
+    let tgt = target_now(&app);
+    set_mode(&mut app, &tgt, ColorPanelMode::CmykSliders).unwrap();
+    assert_eq!(picked_mode(app.ui.color_panel.mode), Some(ColorPanelMode::CmykSliders));
+    assert!(matches!(crate::panels::current_paints(&app).0.color(), Some(Color::Cmyk { .. })), "CMYK converts the colour");
+    // A pick for the inactive proxy leaves the fill alone.
+    let fill = paints_hex(&app).0;
+    let tgt = target_now(&app);
+    choose(&mut app, &tgt, Color::rgb8(0, 255, 0), Live::Released, true);
+    assert_eq!(paints_hex(&app), (fill, "#00ff00".into()));
+}
+
+#[test]
+fn a_global_colour_shows_the_tint_row_and_the_t_row_sets_its_tint() {
+    let mut app = app();
+    app.run("swatch.new", json!({"name": "Ink", "color": {"c": 0, "m": 1, "y": 0, "k": 0}, "spot": true})).unwrap();
+    app.run("paint.setFill", json!({"swatch": "Ink", "tint": 50})).unwrap();
+    let tgt = target_now(&app);
+    assert!(matches!(shown(&app, &tgt), ColorPanelShown::Tint(_)), "a swatch-linked colour shows Tint");
+    let tint = tgt.tint().expect("the tint");
+    apply_tint(&mut app, &tgt, tint, 0.4, Live::Released);
+    let Paint::Solid { swatch, tint, .. } = crate::panels::current_paints(&app).0 else { panic!("still solid") };
+    assert_eq!(swatch.as_deref(), Some("Ink"), "the link stays");
+    assert!((tint - 0.4).abs() < 1e-3, "{tint}");
+}
+
+/// `ui.colorPanel {rgbPercent}` sets the panel's units, and `ui.colorRgbPercent` switches them.
+#[test]
+fn rgb_percent_switches_the_units_through_the_commands() {
+    let mut app = app();
+    app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
+    assert_eq!(app.run("ui.colorPanel", json!({"rgbPercent": true})).unwrap()["rgbPercent"], true);
+    assert!(app.ui.color_panel.rgb_percent);
+    assert_eq!(paints_hex(&app).0, "#336699", "the color does not change");
+    assert_eq!(app.run("ui.colorRgbPercent", json!({})).unwrap(), json!(false));
+    assert!(!app.ui.color_panel.rgb_percent);
+    // Typed percents reach the colour as working 0 to 255 values: 50 % is 127.5.
+    let mut v = model_values(&Color::rgb(0.2, 0.4, 0.6));
+    v.values[0] = 50.0 * 255.0 / 100.0;
+    let c = color_of_values(&v);
+    let Color::Rgb { r, g, b } = c else { panic!("RGB") };
+    assert!((r - 0.5).abs() < 1e-6 && (g - 0.4).abs() < 1e-6 && (b - 0.6).abs() < 1e-6, "{r} {g} {b}");
+    app.run("paint.setFill", json!({"color": "#803366"})).unwrap();
+    assert!((fill_rgb(&app)[0] - 128.0 / 255.0).abs() < 1e-6);
+}
+
+/// `ui.colorPanel {mode}` picks a mode as the panel menu does: HSB shows an RGB fill as H, S and
+/// B, and CMYK converts it as one undo step.
+#[test]
+fn ui_color_panel_picks_a_mode_as_the_menu_does() {
+    let mut app = app();
+    app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
+    let r = app.run("ui.colorPanel", json!({"mode": "hsb"})).unwrap();
+    assert_eq!(r, json!({"mode": "hsb", "options": true, "recentColors": true, "rgbPercent": false, "shown": "hsb"}));
+    assert_eq!(shown_mode(&app), Some(ColorPanelMode::HsbSliders));
+    assert_eq!(app.ui.color_panel.mode, ColorPanelMode::HsbSliders);
+    assert_eq!(paints_hex(&app).0, "#336699", "HSB keeps the RGB color");
+    assert_eq!(app.run("ui.colorPanel", json!({"mode": "cmyk"})).unwrap()["shown"], "cmyk");
+    assert!(matches!(crate::panels::current_paints(&app).0.color(), Some(Color::Cmyk { .. })), "CMYK converts the color");
+    app.run("edit.undo", json!({})).unwrap();
+    assert!(matches!(crate::panels::current_paints(&app).0.color(), Some(Color::Rgb { .. })), "undo restores it");
+    assert_eq!(paints_hex(&app).0, "#336699");
+    // `{}` reads the settings: CMYK stays picked, and the RGB fill shows in its own model.
+    assert_eq!(
+        app.run("ui.colorPanel", json!({})).unwrap(),
+        json!({"mode": "cmyk", "options": true, "recentColors": true, "rgbPercent": false, "shown": "rgb"})
+    );
+    // A tint of a global swatch shows Tint mode.
+    app.run("swatch.new", json!({"name": "Ink", "color": {"c": 0, "m": 1, "y": 0, "k": 0}, "spot": true})).unwrap();
+    app.run("paint.setFill", json!({"swatch": "Ink", "tint": 50})).unwrap();
+    assert_eq!(app.run("ui.colorPanel", json!({})).unwrap()["shown"], "tint");
+}
+
+/// A mode the panel menu doesn't list, Lab included, and an options value that isn't true or
+/// false answer an error, and the command then changes nothing.
+#[test]
+fn ui_color_panel_answers_an_error_for_a_mode_off_the_menu() {
+    let mut app = app();
+    for m in [json!("lab"), json!("oklch"), json!("hsl"), json!("future"), json!("RGB"), json!(3)] {
+        let e = app.run("ui.colorPanel", json!({"mode": m})).unwrap_err();
+        assert_eq!(e, "`mode` must be grayscale, rgb, hsb, cmyk or websafe", "{m}");
+    }
+    assert_eq!(app.run("ui.colorPanel", json!({"mode": "cmyk", "options": "no"})).unwrap_err(), "`options` must be true or false");
+    assert_eq!((picked_mode(app.ui.color_panel.mode), app.ui.color_panel.hide_options), (None, false));
+}
+
+/// `ui.colorPanel` answers every junk parameter, with and without a document, without a panic.
+#[test]
+fn ui_color_panel_answers_junk_params_without_a_panic() {
+    let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == "ui.colorPanel").expect("registered").3;
+    let mut app = app();
+    app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
+    for p in vectorcraft_testkit::strategies::junk_params(doc, "/nonexistent").into_iter().chain(vectorcraft_testkit::strategies::junk_values()) {
+        let _ = app.run("ui.colorPanel", p);
+    }
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    assert_eq!(app.run("ui.colorPanel", json!({"mode": "cmyk"})).unwrap()["mode"], "cmyk");
+}
+
+#[test]
+fn ui_color_panel_keeps_its_mode_when_a_symbol_part_rejects_the_conversion() {
+    let mut app = app();
+    app.run("paint.editGradient", json!({"stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]})).unwrap();
+    app.run("shape.rectangle", json!({"x": 90, "y": 10, "width": 50, "height": 50})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let instance = app.run("symbol.new", json!({"name": "Sample", "type": "dynamic"})).unwrap()["id"].clone();
+    app.run("symbol.instance.selectPart", json!({"id": instance, "path": [0]})).unwrap();
+    assert!(matches!(target_now(&app), Target::Stop { .. }));
+    app.ui.color_panel.mode = ColorPanelMode::RgbSliders;
+    let before = crate::panels::current_paints(&app);
+    let undo = app.session.active().unwrap().history.undo.len();
+    assert!(app.run("ui.colorPanel", json!({"mode": "grayscale"})).unwrap_err().contains("symbol"));
+    assert_eq!(crate::panels::current_paints(&app), before);
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+    assert_eq!(app.ui.color_panel.mode, ColorPanelMode::RgbSliders);
+}
+
+#[test]
+fn dragging_a_stop_without_a_document_reports_the_preview_setup_error() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let setup = app.begin_interaction("Gradient").unwrap_err();
+    let drag = crate::panels::gradient::edit_stop(&mut app, 0, json!({"opacity": 0.25}), false, None, Live::Dragging);
+    assert_eq!(drag, Err(setup));
+    let release = crate::panels::gradient::edit_stop(&mut app, 0, json!({"opacity": 0.25}), false, None, Live::Released);
+    assert!(release.unwrap_err().contains("paint.editGradient"));
+}
+
+#[test]
+fn a_mixed_selection_has_no_colour_to_edit() {
+    let mut app = app();
+    let ctx = crate::testing::ui_context();
+    let b = app.run("shape.rectangle", json!({"x": 80, "y": 10, "width": 50, "height": 50})).unwrap()["id"].clone();
+    app.run("select.all", json!({})).unwrap();
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    app.run("paint.setFill", json!({"color": "#00ff00", "ids": [b]})).unwrap();
+    assert_eq!(crate::panels::mixed_paints(&app, &ctx), (true, false));
+    ctx.run_ui(Default::default(), |ui| assert_eq!(target(&app, ui).color(), None)).textures_delta.clear();
+    // The Eyedropper armed for a stop of the Live Paint Bucket's gradient shows the bucket's color.
+    app.select_tool("eyedropper");
+    assert_eq!(crate::panels::mixed_paints(&app, &ctx), (true, false));
+    app.session.set_tool_option("stop", &json!("livePaintBucket"));
+    assert_eq!(crate::panels::mixed_paints(&app, &ctx), (false, false), "arming the pick recomputes it");
+    app.session.set_tool_option("stop", &serde_json::Value::Null);
+    app.run("paint.setFill", json!({"color": "#0000ff"})).unwrap();
+    assert_eq!(crate::panels::mixed_paints(&app, &ctx), (false, false), "a new revision recomputes it");
+}
+
+/// With gradient mesh points picked, the panel edits and shows their color (a solid fill
+/// recolors just them), not the mesh object's fill, so the sliders keep the value they set,
+/// through a drag too; "?" when the picked points differ, which picking alone (no new revision)
+/// updates. The Control bar's opacity is the picked point's.
+#[test]
+fn picked_mesh_points_are_the_color_the_panel_shows_and_edits() {
+    use vectorcraft_doc::NodeKind;
+    use vectorcraft_engine::ViewInfo;
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let mut app = app();
+    let ctx = crate::testing::ui_context();
+    let id = app.session.active().unwrap().selection.objects[0];
+    app.run("paint.setFill", json!({"color": "#ff8500"})).unwrap();
+    app.run("object.mesh.create", json!({"rows": 2, "cols": 2})).unwrap();
+    app.run("object.mesh.setPointColor", json!({"id": id.0, "index": 0, "color": "#0000ff", "opacity": 0.5})).unwrap();
+    let v = ViewInfo::default();
+    app.session.select_tool("mesh", v).unwrap();
+    let click = |app: &mut VectorcraftApp, x: f64, y: f64, shift: bool| {
+        for k in [PointerKind::Down, PointerKind::Up] {
+            let mut ev = PointerEvent::new(k, x, y);
+            ev.mods.shift = shift;
+            app.session.pointer(&ev, v).unwrap();
+        }
+    };
+    let picked = |app: &VectorcraftApp| app.session.fill_mesh_points().into_iter().flat_map(|(_, v)| v).collect::<Vec<_>>();
+    // The top-left corner point (index 0).
+    click(&mut app, 10.0, 10.0, false);
+    assert_eq!(picked(&app), vec![0], "the click picks the top-left point");
+    assert_eq!(crate::panels::mixed_paints(&app, &ctx), (false, false));
+    let tgt = target_with(&app, false);
+    assert_eq!(tgt.color().map(|c| c.to_hex()), Some("#0000ff".into()), "the picked point's color, not the object's fill");
+    assert_eq!(crate::panels::current_transparency(&app).map(|t| t.0), Some(0.5), "the picked point's opacity");
+    // A slider drag: each step shows the color it set, and the release keeps it.
+    for c in [Color::rgb8(250, 0, 120), Color::rgb8(240, 10, 140)] {
+        let tgt = target_with(&app, false);
+        apply(&mut app, &tgt, c, Live::Dragging, false);
+        assert_eq!(target_with(&app, false).color(), Some(c), "the drag shows the color it set");
+    }
+    let orange = Color::rgb8(255, 128, 0);
+    let tgt = target_with(&app, false);
+    apply(&mut app, &tgt, orange, Live::Released, false);
+    assert_eq!(target_with(&app, false).color(), Some(orange), "the panel keeps the color it set");
+    let NodeKind::Mesh(m) = &app.session.active().unwrap().doc.node(id).unwrap().kind else { panic!("still a gradient mesh") };
+    assert_eq!(m.points[0].color, orange);
+    let middle = m.idx(0, 1);
+    assert_ne!(m.points[middle].color, orange, "only the picked point");
+    assert_eq!(crate::panels::mixed_paints(&app, &ctx), (false, false));
+    // Shift-click the top middle point (still the object's color): the two differ.
+    click(&mut app, 35.0, 10.0, true);
+    assert_eq!(picked(&app), vec![0, middle], "the Shift-click adds the top middle point");
+    assert_eq!(crate::panels::mixed_paints(&app, &ctx), (true, false), "picking recomputes it");
+}
+
+/// The panel's Fill and Stroke wells show a gradient and None as the Tools panel's proxy does,
+/// not as black.
+#[test]
+fn the_wells_show_a_gradient_and_none_as_the_tools_proxy_does() {
+    use crate::tests::panel_harness::Panel;
+    let painted = || {
+        let mut app = app();
+        let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+        app.run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
+        app.run("paint.setStroke", json!({"none": true})).unwrap();
+        app
+    };
+    let color = Panel::new(painted(), show);
+    let tools = Panel::new(painted(), crate::panels::proxy);
+    // The wells are unnamed parts of the pair, so they are found by the value each one reads as.
+    let wells = tools.values();
+    assert_eq!(wells.len(), 2, "the Tools proxy's two wells read as {wells:?}");
+    assert_ne!(wells[0], wells[1], "a gradient and None read differently");
+    for well in &wells {
+        assert!(color.shows_value(well), "the Color panel shows a well that reads as {well:?}");
+    }
+}
+
+/// The panel's Stroke well shows a solid stroke as a ring, as the Tools panel's proxy does: a band
+/// of the stroke's color round an open middle, not a square filled with it.
+#[test]
+fn the_stroke_well_is_a_ring_as_in_the_tools_proxy() {
+    use crate::tests::panel_harness::Panel;
+    let stroke = egui::Color32::from_rgb(0xcc, 0x33, 0x11);
+    let painted = || {
+        let mut app = app();
+        app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
+        app.run("paint.setStroke", json!({"color": "#cc3311"})).unwrap();
+        // A recent colour chip would paint the stroke's colour as a filled square too.
+        app.session.recent_colors.clear();
+        app
+    };
+    // How `draw` paints the stroke's color: as a band (a wide outline) and as a filled rectangle.
+    let looks = |draw: fn(&mut VectorcraftApp, &mut Ui)| {
+        let mut panel = Panel::new(painted(), draw);
+        let (shapes, _) = panel.paint_at(1.0);
+        let rects: Vec<_> = shapes.iter().filter_map(|s| if let egui::Shape::Rect(r) = s { Some(r.clone()) } else { None }).collect();
+        let band = rects.iter().any(|r| r.stroke.color == stroke && r.stroke.width > 1.0);
+        let filled = rects.iter().any(|r| r.fill == stroke);
+        (band, filled)
+    };
+    assert_eq!(looks(crate::panels::proxy), (true, false), "the Tools proxy paints the stroke as a ring");
+    assert_eq!(looks(show), (true, false), "the Color panel paints the stroke as a ring, not a filled square");
+}
+
+/// With the Color or the Gradient panel open as a pop-out, each frame at rest runs one pass of the window: no frame
+/// runs a second pass that egui discards.
+#[test]
+fn an_open_color_or_gradient_pop_out_runs_one_pass_a_frame() {
+    for panel in ["color", "gradient"] {
+        let mut app = app();
+        app.run("window.panel", json!({"panel": panel})).unwrap();
+        let ctx = crate::testing::ui_context();
+        let mut time = 0.0;
+        let mut passes = |app: &mut VectorcraftApp| {
+            time += 1.0 / 60.0;
+            let raw = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+                focused: true,
+                ..Default::default()
+            };
+            let before = ctx.cumulative_pass_nr();
+            let _ = crate::testing::app_frame(app, &ctx, raw);
+            ctx.cumulative_pass_nr() - before
+        };
+        for _ in 0..4 {
+            passes(&mut app);
+        }
+        assert_eq!(app.ui.open_panel.as_deref(), Some(panel), "the {panel} pop-out is open");
+        let counted: Vec<u64> = (0..10).map(|_| passes(&mut app)).collect();
+        assert_eq!(counted, vec![1; 10], "the {panel} pop-out: one pass in each of 10 frames at rest");
+    }
+}
+
+#[test]
+fn the_color_panel_edits_the_selected_stroke_well_without_changing_fill() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let mut app = app();
+    app.run("paint.setFill", json!({"color": "#224466"})).unwrap();
+    app.run("paint.setStroke", json!({"color": "#aa5522"})).unwrap();
+    app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let (fill, stroke) = paints_hex(&panel.app());
+    let fill_well = panel.rect_role_with_value(Role::RADIO_BUTTON, &fill);
+    let stroke_well = panel.rect_role_with_value(Role::RADIO_BUTTON, &stroke);
+    let stroke_hit = egui::pos2(stroke_well.center().x, (fill_well.bottom() + stroke_well.bottom()) / 2.0);
+    assert!(stroke_well.contains(stroke_hit) && !fill_well.contains(stroke_hit), "click the exposed part of Stroke");
+    panel.click_at(stroke_hit);
+    assert!(!panel.app().session.fill_active, "the Color panel made Stroke active");
+    panel.click("Black");
+    assert_eq!(paints_hex(&panel.app()), (fill.clone(), "#000000".into()));
+    assert_ne!(stroke, "#000000");
+
+    panel.click_with("White", egui::Modifiers::ALT);
+    assert_eq!(paints_hex(&panel.app()), ("#ffffff".into(), "#000000".into()));
+    assert!(!panel.app().session.fill_active, "Alt edits Fill without activating it");
+
+    panel.click("None");
+    assert_eq!(paints_hex(&panel.app()), ("#ffffff".into(), String::new()));
+
+    let fill_hit = egui::pos2(fill_well.center().x, (fill_well.top() + stroke_well.top()) / 2.0);
+    assert!(fill_well.contains(fill_hit) && !stroke_well.contains(fill_hit), "click the exposed part of Fill");
+    panel.click_at(fill_hit);
+    assert!(panel.app().session.fill_active);
+    panel.click("Black");
+    assert_eq!(paints_hex(&panel.app()), ("#000000".into(), String::new()));
+}
+
+/// A Color drag of the stop a preview shows moved past its neighbor keeps recoloring that stop on every update,
+/// not the stop at index 0 once the first update changed the previewed stops.
+#[test]
+fn a_color_drag_keeps_recoloring_the_stop_a_preview_shows() {
+    let mut app = app();
+    app.session.fill_active = true;
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 0.5, "color": "#808080"}, {"offset": 1, "color": "#000000"}]);
+    app.run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    let before = crate::panels::current_paints(&app).0;
+    let undo = app.session.active().unwrap().history.undo.len();
+    app.begin_interaction("Gradient").unwrap();
+    let moved = json!([{"offset": 0.5, "color": "#808080"}, {"offset": 0.75, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": moved})).unwrap();
+    assert!(app.session.preview_stop(Some(1)));
+    for (hex, phase) in [("#ff0000", Live::Dragging), ("#00ff00", Live::Dragging), ("#0000ff", Live::Released)] {
+        let tgt = target_now(&app);
+        assert!(matches!(tgt, Target::Stop { index: 1, .. }), "the drag targets the previewed stop before {hex}");
+        apply(&mut app, &tgt, Color::from_hex(hex).unwrap(), phase, false);
+    }
+    let Paint::Gradient(g) = crate::panels::current_paints(&app).0 else { panic!("the fill is not a gradient") };
+    let hexes: Vec<String> = g.gradient.stops.iter().map(|s| s.color.to_hex()).collect();
+    assert_eq!(hexes, ["#808080", "#0000ff", "#000000"], "stop 0 keeps its color and the moved stop takes the final color");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(crate::panels::current_paints(&app).0, before);
+}
