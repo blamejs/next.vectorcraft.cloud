@@ -72,17 +72,15 @@ start a run in this repository: when its `on:` block names `release`, `rc-dry-ru
 `workflow_run`, or has a push trigger without a `branches` filter. The push starts `rc-release.yml`, which
 calls the shared release workflow of storytold/craft-common-actions with VectorCraft's inputs. The
 workflow file is pinned to a commit; it calls its own actions at `@main`. The files appear in a
-draft release `v<version>-rc.<n>`. The `freebsd-pkg` jobs build a `.pkg` from each FreeBSD tarball
-with `pkg create`, install each with `pkg add` in a FreeBSD VM and run `vectorcraft-cli --version`;
-on `release` they are signed and added to the draft and to both checksum lists. When every
+draft release `v<version>-rc.<n>`. The shared workflow's FreeBSD jobs write a `.pkg` beside each
+FreeBSD tarball, and both checksum lists cover them. When every
 signature and checksum verifies, the `publish` job publishes the draft as a prerelease, never as
 the latest release. Flatpak OCI images are built but not pushed to any registry. The About window's
 build commit is the commit on `release`, and `RC-SOURCE.txt` in that commit names the VectorCraft
 commit.
 
 `scripts/cut-rc.sh --dry-run [<vectorcraft-ref>]` pushes the same tree to the `rc-dry-run` branch
-instead. A dry run builds every platform except macOS, builds and tests the FreeBSD packages, signs
-nothing, passes no secret to any job and makes no release.
+instead. A dry run builds every platform except macOS, signs nothing, passes no secret to any job and makes no release.
 
 ### Secrets
 
@@ -96,7 +94,7 @@ run gets none of its secrets. The environment holds:
 - `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_SIGNING_ENDPOINT`,
   `AZURE_SIGNING_ACCOUNT` and `AZURE_CERT_PROFILE`: Azure Trusted Signing for the Windows files.
 - `LINUX_SIGNING_KEY`: an ASCII-armored OpenPGP secret key without a passphrase. It signs the Linux
-  and FreeBSD packages, the Flatpak bundles, `SHA256SUMS.txt` and `SHA3-512SUMS.txt`, and the release
+  packages, the Flatpak bundles, `SHA256SUMS.txt` and `SHA3-512SUMS.txt`, and the release
   carries its public half as `release-signing-key.asc`. The `publish` job requires that key to be
   `1C03D6A07B16BAE1E89B8130C54968FD852900F6` (`RELEASE_KEY_FINGERPRINT` in `rc-release.yml`) or one
   of its subkeys.
