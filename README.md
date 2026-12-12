@@ -40,6 +40,62 @@ The repository needs two secrets:
 The Worker is deployed by hand: `npm ci`, `npx wrangler login`, then `npx wrangler deploy`. The bucket was created
 with `npx wrangler r2 bucket create web-app-next`.
 
+## Release candidates
+
+This repository also publishes VectorCraft release candidates: every file a VectorCraft release
+holds (Windows x64 and arm64 MSI and portable zip, the signed and notarized macOS universal DMG and
+CLI zip, Linux AppImage, deb, rpm, tar.gz and Flatpak for x86_64 and aarch64, Arch packages, riscv64
+deb, rpm and tar.gz, FreeBSD x86_64 and aarch64, the web zip, signatures, `SHA256SUMS.txt` and
+`SHA3-512SUMS.txt`), as a prerelease `v<version>-rc.<n>` of this repository.
+
+To cut one, run this from an up-to-date `main`:
+
+```sh
+scripts/cut-rc.sh [<vectorcraft-ref> [<rc-number>]]
+```
+
+`<vectorcraft-ref>` is a branch, tag or commit of storytold/vectorcraft and defaults to `main`. The
+version is the one in VectorCraft's `Cargo.toml` at that commit, or the next minor version when
+VectorCraft has released that version already (0.25.3 gives 0.26.0); `--version 0.27.0` sets it.
+The rc number defaults to one more than the highest existing `v<version>-rc.*` tag or release.
+
+The script pushes a commit with no parent to the `release` branch: VectorCraft's tree at that
+commit, without VectorCraft's own workflows, plus `.github/workflows/rc-release.yml` from the
+checked-out commit and `RC-SOURCE.txt`, which names the VectorCraft commit, the version and the
+craft-fonts commit pinned in VectorCraft's `release.yml`. The push starts `rc-release.yml`, which
+calls the shared release workflow of storytold/craft-common-actions (pinned to a commit) with
+VectorCraft's inputs. The files appear in a draft release `v<version>-rc.<n>`. When every required
+file is there and every signature and checksum verifies, the `publish` job publishes the draft as a
+prerelease, never as the latest release. Flatpak OCI images are built but not pushed to any
+registry. The About window's build commit is the commit on `release`, and `RC-SOURCE.txt` in that
+commit names the VectorCraft commit.
+
+`scripts/cut-rc.sh --dry-run [<vectorcraft-ref>]` pushes the same tree to the `rc-dry-run` branch
+instead. A dry run builds every platform without signing and makes no release. The shared workflow
+builds no macOS files in a dry run, so `rc-release.yml` builds the macOS universal DMG and CLI zip
+itself with an ad-hoc signature and keeps them as the `dry-run-macos-universal` workflow artifact.
+
+### Signing
+
+The jobs that build and sign a release candidate run in the `release` environment, which only the
+`release` branch can use. On `release`, the Windows and macOS builds stop unless their signing
+secrets are set, and the release stays a draft unless the Linux signing key is set. The environment
+needs these secrets:
+
+- `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `KEYCHAIN_PASSWORD`: the Developer ID
+  Application certificate (base64 `.p12`), its password, and a password for the temporary keychain.
+- `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID`: the notarization account, its app-specific
+  password and the team ID.
+- `WINDOWS_CERTIFICATE`, `WINDOWS_CERTIFICATE_PASSWORD`: a code-signing certificate (base64 `.pfx`)
+  and its password, or else all six Azure Trusted Signing values: `AZURE_TENANT_ID`,
+  `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT` and
+  `AZURE_CERT_PROFILE`.
+- `LINUX_SIGNING_KEY`: an ASCII-armored OpenPGP secret key without a passphrase. It signs the Linux
+  packages, the Flatpak bundles, `SHA256SUMS.txt` and `SHA3-512SUMS.txt`, and the release carries its
+  public half as `release-signing-key.asc`. The `publish` job requires that key to be
+  `1C03D6A07B16BAE1E89B8130C54968FD852900F6` (StudioCraft release signing, `RELEASE_KEY_FINGERPRINT`
+  in `rc-release.yml`) or one of its subkeys.
+
 ## Checks
 
 - `npm test` runs the Worker's tests.

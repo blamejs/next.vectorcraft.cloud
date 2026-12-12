@@ -1,0 +1,599 @@
+name: Release candidate
+
+# Builds every VectorCraft release file from the commit named in RC-SOURCE.txt, through the suite's
+# shared release workflow with VectorCraft's own inputs, and publishes the result as a prerelease
+# v<version> of this repository. scripts/cut-rc.sh writes the tree this runs on (VectorCraft's tree,
+# without its workflows, plus this file and RC-SOURCE.txt) and pushes it, which starts this workflow.
+#
+# - A push to `release` signs every file with the secrets of the `release` environment and
+#   publishes the draft as a prerelease once its files and signatures check out.
+# - A push to `rc-dry-run` (scripts/cut-rc.sh --dry-run), or a manual run with `dry-run` set, is a
+#   dry run: the shared workflow builds everything except macOS without signing or a draft, and the
+#   macos-compile and macos-package jobs below build the macOS universal DMG and CLI with an ad-hoc
+#   signature. A dry run is not made on `release` itself: there the shared workflow's Windows job
+#   requires the signing secrets even in a dry run.
+#
+# On main, where there is no RC-SOURCE.txt, the source job stops a manual run.
+on:
+  push:
+    branches: [release, rc-dry-run]
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: "Build and check only: no signing and no draft release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rc-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # The fingerprint of the key in release-signing-key.asc (StudioCraft release signing). The
+  # LINUX_SIGNING_KEY in the `release` environment must be this key or one of its subkeys.
+  RELEASE_KEY_FINGERPRINT: 1C03D6A07B16BAE1E89B8130C54968FD852900F6
+
+jobs:
+  # Reads RC-SOURCE.txt: the storytold/vectorcraft commit, the version and the craft-fonts commit
+  # that VectorCraft's release.yml pins at that commit.
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      vectorcraft: ${{ steps.read.outputs.vectorcraft }}
+      version: ${{ steps.read.outputs.version }}
+      craft-fonts-ref: ${{ steps.read.outputs.craft-fonts-ref }}
+      date: ${{ steps.read.outputs.date }}
+      dry-run: ${{ steps.read.outputs.dry-run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: RC-SOURCE.txt
+          sparse-checkout-cone-mode: false
+      - name: Read RC-SOURCE.txt
+        id: read
+        env:
+          INPUT_DRY_RUN: ${{ inputs.dry-run }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ ! -f RC-SOURCE.txt ]; then
+            echo "::error::$REF has no RC-SOURCE.txt. Run scripts/cut-rc.sh, which pushes the release-candidate tree to release or rc-dry-run."
+            exit 1
+          fi
+          # Only `release` builds a signed release candidate; every other ref is a dry run.
+          if [ "$REF" = refs/heads/release ] && [ "$INPUT_DRY_RUN" != true ]; then
+            DRY_RUN=false
+          elif [ "$REF" = refs/heads/release ]; then
+            echo "::error::A dry run on release would stop at the shared workflow's Windows signing check; run scripts/cut-rc.sh --dry-run, which uses rc-dry-run."
+            exit 1
+          else
+            DRY_RUN=true
+          fi
+          echo "dry-run=$DRY_RUN" >>"$GITHUB_OUTPUT"
+          value() { sed -n "s/^$1=//p" RC-SOURCE.txt; }
+          vectorcraft="$(value vectorcraft)"
+          version="$(value version)"
+          fonts="$(value craft-fonts-ref)"
+          [[ $vectorcraft =~ ^[0-9a-f]{40}$ ]] || { echo "::error::RC-SOURCE.txt: vectorcraft=$vectorcraft is not a commit"; exit 1; }
+          [[ $fonts =~ ^[0-9a-f]{40}$ ]] || { echo "::error::RC-SOURCE.txt: craft-fonts-ref=$fonts is not a commit"; exit 1; }
+          [[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.[1-9][0-9]*$ ]] \
+            || { echo "::error::RC-SOURCE.txt: version=$version is not a version like 0.26.0-rc.1"; exit 1; }
+          {
+            echo "vectorcraft=$vectorcraft"
+            echo "version=$version"
+            echo "craft-fonts-ref=$fonts"
+            echo "date=$(date -u +%Y-%m-%d)"
+          } >>"$GITHUB_OUTPUT"
+          {
+            echo "### VectorCraft $version release candidate"
+            echo
+            echo "Source: https://github.com/storytold/vectorcraft/commit/$vectorcraft"
+            echo "craft-fonts: $fonts"
+            echo "Dry run: $DRY_RUN"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+  # Writes contributors/contributors.json for the VectorCraft commit, as VectorCraft's release
+  # workflow does through refresh-contributors.yml. That workflow reads the calling repository's
+  # history, so this job runs the same generator on a checkout of storytold/vectorcraft instead.
+  credits:
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      artifact-name: contributor-snapshot-${{ github.run_id }}-${{ github.run_attempt }}
+    env:
+      SOURCE: ${{ needs.source.outputs.vectorcraft }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - name: Check out VectorCraft
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/vectorcraft
+          ref: ${{ needs.source.outputs.vectorcraft }}
+          path: vectorcraft
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Check out the contributor generator
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/craft-common-actions
+          ref: 3b78d295663716c5f5da97a95142410dd2f48625
+          path: craft-common-actions
+          sparse-checkout: actions/refresh-contributors
+          persist-credentials: false
+      - name: Refresh contributor credits for the VectorCraft commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 craft-common-actions/actions/refresh-contributors/refresh_contributors.py \
+            --repo storytold/vectorcraft --directory vectorcraft
+          python3 - <<'PY'
+          import json, os, sys
+          credits = json.load(open("vectorcraft/contributors/contributors.json"))
+          if credits.get("head") != os.environ["SOURCE"]:
+              sys.exit(f"contributor snapshot is for {credits.get('head')}, not {os.environ['SOURCE']}")
+          if credits.get("repo") != "storytold/vectorcraft":
+              sys.exit(f"contributor snapshot is for {credits.get('repo')}, not storytold/vectorcraft")
+          if not credits.get("contributors"):
+              sys.exit("contributor snapshot is empty")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: contributor-snapshot-${{ github.run_id }}-${{ github.run_attempt }}
+          path: vectorcraft/contributors/contributors.json
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: [source, credits]
+    # The shared workflow creates the draft release (contents: write). Its Flatpak job asks for
+    # packages: write; with stage-flatpak-oci set it builds the OCI layout without pushing it.
+    permissions:
+      contents: write
+      packages: write
+    # Pinned to craft-common-actions main of 2026-12-11. The workflow calls its own composite
+    # actions at @main.
+    uses: storytold/craft-common-actions/.github/workflows/release.yml@3b78d295663716c5f5da97a95142410dd2f48625
+    with:
+      dry-run: ${{ needs.source.outputs.dry-run == 'true' }}
+      # The inputs of VectorCraft's .github/workflows/release.yml. stage-flatpak-oci keeps the
+      # Flatpak OCI images off every registry; the .flatpak files are in the release.
+      stage-flatpak-oci: true
+      app-name: vectorcraft
+      app-title: VectorCraft
+      macos-runner: macos-15
+      macos-split-build: true
+      craft-fonts-ref: ${{ needs.source.outputs.craft-fonts-ref }}
+      web-craft-fonts: true
+      version: ${{ needs.source.outputs.version }}
+      contributors-artifact: ${{ needs.credits.outputs.artifact-name }}
+    secrets:
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+      WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+      AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+      AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+      AZURE_CERT_PROFILE: ${{ secrets.AZURE_CERT_PROFILE }}
+      LINUX_SIGNING_KEY: ${{ secrets.LINUX_SIGNING_KEY }}
+
+  # A dry run of the shared workflow builds no macOS files. These two jobs build the universal DMG
+  # and CLI zip the same way (split compile, then packaging/macos/package.sh --skip-build) with an
+  # ad-hoc signature and no notarization, and keep them as the `dry-run-macos-universal` artifact.
+  macos-compile:
+    name: macOS dry-run compile (${{ matrix.target }})
+    needs: [source, credits]
+    if: needs.source.outputs.dry-run == 'true'
+    runs-on: macos-15
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      VERSION: ${{ needs.source.outputs.version }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Load refreshed contributor credits
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.credits.outputs.artifact-name }}
+          path: contributors
+      - name: Export the app's build variables
+        uses: storytold/craft-common-actions/actions/export-app-build-env@3b78d295663716c5f5da97a95142410dd2f48625
+        with:
+          app-name: vectorcraft
+          version: ${{ needs.source.outputs.version }}
+          date: ${{ needs.source.outputs.date }}
+      - name: Check out craft-fonts
+        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@3b78d295663716c5f5da97a95142410dd2f48625
+        with:
+          ref: ${{ needs.source.outputs.craft-fonts-ref }}
+      - name: Check out craft-i18n
+        uses: storytold/craft-common-actions/actions/checkout-craft-i18n@3b78d295663716c5f5da97a95142410dd2f48625
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@3b78d295663716c5f5da97a95142410dd2f48625
+        with:
+          targets: ${{ matrix.target }}
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          targets: ${{ steps.rust.outputs.targets }}
+          components: ${{ steps.rust.outputs.components }}
+      - name: Apply the version
+        run: cargo xtask version set "$VERSION"
+      - name: Build architecture
+        env:
+          BUILD_TARGET: ${{ matrix.target }}
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+        run: cargo build --release --locked --target "$BUILD_TARGET" -p vectorcraft -p vectorcraft-cli
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dry-run-macos-binaries-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/release/vectorcraft
+            target/${{ matrix.target }}/release/vectorcraft-cli
+          if-no-files-found: error
+          retention-days: 3
+
+  macos-package:
+    name: macOS dry-run universal
+    needs: [source, credits, macos-compile]
+    if: needs.source.outputs.dry-run == 'true'
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      VERSION: ${{ needs.source.outputs.version }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Load refreshed contributor credits
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.credits.outputs.artifact-name }}
+          path: contributors
+      - name: Export the app's build variables
+        uses: storytold/craft-common-actions/actions/export-app-build-env@3b78d295663716c5f5da97a95142410dd2f48625
+        with:
+          app-name: vectorcraft
+          version: ${{ needs.source.outputs.version }}
+          date: ${{ needs.source.outputs.date }}
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@3b78d295663716c5f5da97a95142410dd2f48625
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          targets: ${{ steps.rust.outputs.targets }}
+          components: ${{ steps.rust.outputs.components }}
+      - name: Apply the version
+        run: cargo xtask version set "$VERSION"
+      - name: Download Apple Silicon binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dry-run-macos-binaries-aarch64-apple-darwin
+          path: target/aarch64-apple-darwin/release
+      - name: Download Intel binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dry-run-macos-binaries-x86_64-apple-darwin
+          path: target/x86_64-apple-darwin/release
+      - name: Verify architecture inputs
+        run: |
+          for binary in vectorcraft vectorcraft-cli; do
+            lipo "target/aarch64-apple-darwin/release/$binary" -verify_arch arm64
+            lipo "target/x86_64-apple-darwin/release/$binary" -verify_arch x86_64
+            chmod +x "target/aarch64-apple-darwin/release/$binary" "target/x86_64-apple-darwin/release/$binary"
+          done
+      - name: Package with an ad-hoc signature
+        run: packaging/macos/package.sh --arch universal --skip-build
+      - name: Check packaged macOS filenames
+        run: |
+          set -euo pipefail
+          expected=("vectorcraft-$VERSION-macos-universal.dmg" "vectorcraft-cli-$VERSION-macos-universal.zip")
+          if ! diff <(printf '%s\n' "${expected[@]}" | sort) <(find dist/release -mindepth 1 -maxdepth 1 -exec basename {} \; | sort); then
+            echo "::error::dist/release does not hold exactly the macOS universal DMG and CLI zip"
+            exit 1
+          fi
+          hdiutil verify "dist/release/vectorcraft-$VERSION-macos-universal.dmg"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dry-run-macos-universal
+          path: dist/release/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # Adds SHA3-512SUMS.txt to the draft release, as StudioCraft's release workflow does: it hashes
+  # the files SHA256SUMS.txt lists, as published, and signs the list with LINUX_SIGNING_KEY. The job
+  # checks out no code.
+  checksums:
+    name: SHA3-512 checksums
+    needs: [source, release]
+    if: needs.source.outputs.dry-run == 'false' && github.ref == 'refs/heads/release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+    outputs:
+      fingerprint: ${{ steps.key.outputs.fingerprint }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v${{ needs.release.outputs.version }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - name: Check openssl's SHA3-512 against the FIPS 202 test vector
+        run: |
+          set -euo pipefail
+          expected=b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0
+          actual="$(printf abc | openssl dgst -sha3-512 -r | cut -d' ' -f1)"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::openssl SHA3-512 of \"abc\" is $actual, expected $expected"
+            exit 1
+          fi
+      - name: Download the draft release's files
+        run: gh release download "$TAG" --dir assets
+      - name: Write SHA3-512SUMS.txt
+        working-directory: assets
+        run: |
+          set -euo pipefail
+          sha256sum --check --strict SHA256SUMS.txt
+          for f in *; do
+            case "$f" in SHA256SUMS.txt | SHA256SUMS.txt.asc | SHA3-512SUMS.txt | SHA3-512SUMS.txt.asc) continue ;; esac
+            if ! awk -v f="$f" '$2 == f { found = 1 } END { exit !found }' SHA256SUMS.txt; then
+              echo "::error::$f is in the release but not in SHA256SUMS.txt"
+              exit 1
+            fi
+          done
+          awk '{ print $2 }' SHA256SUMS.txt | while read -r f; do
+            printf '%s  %s\n' "$(openssl dgst -sha3-512 -r -- "$f" | cut -d' ' -f1)" "$f"
+          done >SHA3-512SUMS.txt
+          if [ "$(wc -l <SHA3-512SUMS.txt)" != "$(wc -l <SHA256SUMS.txt)" ]; then
+            echo "::error::SHA3-512SUMS.txt and SHA256SUMS.txt list different numbers of files"
+            exit 1
+          fi
+          cat SHA3-512SUMS.txt
+      - name: Import the Linux signing key
+        id: key
+        uses: storytold/craft-common-actions/actions/import-signing-key@3b78d295663716c5f5da97a95142410dd2f48625
+        with:
+          key: ${{ secrets.LINUX_SIGNING_KEY }}
+      - name: Sign SHA3-512SUMS.txt
+        if: steps.key.outputs.enabled == 'true'
+        working-directory: assets
+        run: |
+          gpg --batch --yes --local-user "$SIGNING_FPR" --armor --detach-sign -o SHA3-512SUMS.txt.asc SHA3-512SUMS.txt
+          gpgv --quiet --keyring "$SIGNING_PUBKEY" SHA3-512SUMS.txt.asc SHA3-512SUMS.txt
+      - name: Attach SHA3-512SUMS.txt to the draft release
+        working-directory: assets
+        run: |
+          set -euo pipefail
+          files=(SHA3-512SUMS.txt)
+          if [ -f SHA3-512SUMS.txt.asc ]; then files+=(SHA3-512SUMS.txt.asc); fi
+          gh release upload "$TAG" --clobber -- "${files[@]}"
+
+  # Checks the Authenticode signatures of the Windows files before the publish job runs.
+  windows-signatures:
+    name: Check the Windows signatures
+    needs: [release, checksums]
+    if: github.ref == 'refs/heads/release'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    # Reading a draft release's files needs write access to contents.
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v${{ needs.release.outputs.version }}
+    steps:
+      - name: Check that each .msi and every .exe in each portable zip has a valid signature
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'windows'
+          gh release download $env:TAG --dir $dir --pattern '*-windows-*.msi' --pattern '*-windows-*-portable.zip'
+          if ($LASTEXITCODE -ne 0) { throw "gh release download failed" }
+          $files = @(Get-ChildItem $dir -Filter '*.msi')
+          foreach ($zip in Get-ChildItem $dir -Filter '*-portable.zip') {
+            $out = Join-Path $dir $zip.BaseName
+            Expand-Archive $zip.FullName -DestinationPath $out
+            $exes = @(Get-ChildItem $out -Recurse -Filter '*.exe')
+            if ($exes.Count -eq 0) { throw "$($zip.Name) holds no .exe" }
+            $files += $exes
+          }
+          if ($files.Count -lt 4) { throw "expected the x64 and arm64 .msi and portable zips, found $($files.Count) files to check" }
+          $bad = 0
+          foreach ($f in $files) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $f.FullName
+            "{0}: {1} ({2})" -f $f.FullName.Substring($dir.Length + 1), $sig.Status, $sig.SignerCertificate.Subject
+            if ($sig.Status -ne 'Valid') {
+              "::error::$($f.Name) has no valid Authenticode signature: $($sig.Status) $($sig.StatusMessage)"
+              $bad++
+            }
+          }
+          if ($bad -gt 0) { exit 1 }
+
+  # Publishes the draft as a prerelease, never as the latest release, after checking that it holds
+  # every file VectorCraft's own releases hold and that every signature and checksum verifies with
+  # the public key in release-signing-key.asc. When a check fails, the release stays a draft.
+  publish:
+    name: Publish the release candidate
+    needs: [source, release, checksums, windows-signatures]
+    if: github.ref == 'refs/heads/release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.release.outputs.version }}
+      TAG: v${{ needs.release.outputs.version }}
+      SOURCE: ${{ needs.source.outputs.vectorcraft }}
+      SIGNING_FPR: ${{ needs.checksums.outputs.fingerprint }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - name: Require the release signing key
+        run: |
+          if [ -z "$SIGNING_FPR" ]; then
+            echo "::error::LINUX_SIGNING_KEY is not set in the release environment, so $TAG stays a draft."
+            exit 1
+          fi
+      - name: Install the checking tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm
+      - name: Download the draft release
+        run: |
+          set -euo pipefail
+          read -r draft target < <(gh release view "$TAG" --json isDraft,targetCommitish --jq '"\(.isDraft) \(.targetCommitish)"')
+          if [ "$draft" != true ]; then
+            echo "::error::$TAG is not a draft release."
+            exit 1
+          fi
+          if [ "$target" != "$GITHUB_SHA" ]; then
+            echo "::error::The draft $TAG targets $target, not $GITHUB_SHA, which this run built."
+            exit 1
+          fi
+          gh release download "$TAG" --dir "$RUNNER_TEMP/assets"
+      - name: Check that every required file is in the draft
+        working-directory: ${{ runner.temp }}/assets
+        run: |
+          set -euo pipefail
+          v="$VERSION"
+          expected=(SHA256SUMS.txt SHA256SUMS.txt.asc SHA3-512SUMS.txt SHA3-512SUMS.txt.asc release-signing-key.asc
+            "vectorcraft-$v-macos-universal.dmg" "vectorcraft-cli-$v-macos-universal.zip" "vectorcraft-web-$v.zip")
+          for arch in x64 arm64; do
+            expected+=("vectorcraft-$v-windows-$arch.msi" "vectorcraft-$v-windows-$arch-portable.zip")
+          done
+          for arch in x86_64 aarch64; do
+            for ext in AppImage AppImage.zsync deb rpm flatpak tar.gz; do
+              expected+=("vectorcraft-$v-linux-$arch.$ext" "vectorcraft-$v-linux-$arch.$ext.asc")
+            done
+            expected+=("vectorcraft-$v-linux-$arch.pkg.tar.zst" "vectorcraft-$v-linux-$arch.pkg.tar.zst.sig")
+            expected+=("vectorcraft-$v-linux-$arch.oci-manifest.json" "vectorcraft-$v-linux-$arch.oci.sig")
+            expected+=("vectorcraft-$v-freebsd-$arch.tar.gz")
+          done
+          for ext in deb rpm tar.gz; do
+            expected+=("vectorcraft-$v-linux-riscv64.$ext" "vectorcraft-$v-linux-riscv64.$ext.asc")
+          done
+          missing=0
+          for f in "${expected[@]}"; do
+            if [ ! -f "$f" ]; then
+              echo "::error::$f is missing from the draft $TAG"
+              missing=1
+            fi
+          done
+          [ "$missing" = 0 ] || exit 1
+          # Files beyond the list (for example new package formats of the shared workflow) are
+          # allowed; the next step requires each of them to be in both checksum lists.
+          for f in *; do
+            printf '%s\n' "${expected[@]}" | grep -Fx -- "$f" >/dev/null || echo "::notice::$TAG also holds $f"
+          done
+          echo "The draft holds all ${#expected[@]} required files."
+      - name: Check the signatures and checksums
+        working-directory: ${{ runner.temp }}/assets
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          # The release ships the public half of the key the release environment signs with, and
+          # that key is the one named in RELEASE_KEY_FINGERPRINT (or one of its subkeys).
+          fprs="$(gpg --batch --with-colons --show-keys release-signing-key.asc | awk -F: '$1 == "fpr" { print $10 }')"
+          grep -x "$SIGNING_FPR" <<<"$fprs" >/dev/null || fail "release-signing-key.asc does not hold the signing key $SIGNING_FPR"
+          grep -x "$RELEASE_KEY_FINGERPRINT" <<<"$fprs" >/dev/null || fail "release-signing-key.asc is not the key $RELEASE_KEY_FINGERPRINT"
+          keyhome="$(mktemp -d)"
+          chmod 700 "$keyhome"
+          gpg --homedir "$keyhome" --batch --quiet --import release-signing-key.asc
+          pubkey="$keyhome/release-signing-key.gpg"
+          gpg --homedir "$keyhome" --batch --export "$RELEASE_KEY_FINGERPRINT" >"$pubkey"
+          [ -s "$pubkey" ] || fail "release-signing-key.asc holds no public key $RELEASE_KEY_FINGERPRINT"
+          for sig in *.asc *.pkg.tar.zst.sig; do
+            [ "$sig" = release-signing-key.asc ] && continue
+            target="${sig%.asc}"
+            target="${target%.sig}"
+            gpgv --quiet --keyring "$pubkey" "$sig" "$target" || fail "$sig does not verify"
+          done
+          sha256sum --check --strict SHA256SUMS.txt || fail "SHA256SUMS.txt does not match the files"
+          while read -r hash name; do
+            [ "$(openssl dgst -sha3-512 -r -- "$name" | cut -d' ' -f1)" = "$hash" ] || fail "$name does not match SHA3-512SUMS.txt"
+          done <SHA3-512SUMS.txt
+          for f in *; do
+            case "$f" in SHA256SUMS.txt | SHA256SUMS.txt.asc | SHA3-512SUMS.txt | SHA3-512SUMS.txt.asc) continue ;; esac
+            for sums in SHA256SUMS.txt SHA3-512SUMS.txt; do
+              awk -v f="$f" '$2 == f { found = 1 } END { exit !found }' "$sums" || fail "$f is not in $sums"
+            done
+          done
+          rpmdb="$(mktemp -d)"
+          rpm --dbpath "$rpmdb" --initdb
+          gpg --homedir "$keyhome" --batch --armor --export "$RELEASE_KEY_FINGERPRINT" >"$keyhome/release-signing-key.asc"
+          rpmkeys --dbpath "$rpmdb" --import "$keyhome/release-signing-key.asc"
+          for f in *.rpm; do
+            out="$(rpmkeys --dbpath "$rpmdb" --checksig -- "$f")"
+            echo "$out"
+            grep -q 'signatures OK' <<<"$out" || fail "$f is not signed with the release key"
+          done
+          for f in *.deb; do
+            ar t "$f" | grep -x _gpgorigin >/dev/null || fail "$f has no _gpgorigin signature"
+            members="$(ar t "$f" | grep -v '^_gpg')"
+            # shellcheck disable=SC2086 # one argument per member name
+            ar p "$f" $members | gpgv --quiet --keyring "$pubkey" <(ar p "$f" _gpgorigin) - || fail "$f: _gpgorigin does not verify"
+          done
+      - name: Publish the prerelease
+        run: |
+          set -euo pipefail
+          notes="$RUNNER_TEMP/notes.md"
+          {
+            echo "VectorCraft $VERSION release candidate, built from https://github.com/storytold/vectorcraft/commit/$SOURCE."
+            echo
+            echo "Verify a download with release-signing-key.asc (fingerprint \`$RELEASE_KEY_FINGERPRINT\`) and SHA256SUMS.txt.asc or SHA3-512SUMS.txt.asc."
+          } >"$notes"
+          gh release edit "$TAG" --notes-file "$notes" --draft=false --prerelease --latest=false
+          echo "Published $TAG as a prerelease." >>"$GITHUB_STEP_SUMMARY"
