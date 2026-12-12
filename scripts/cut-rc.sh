@@ -7,11 +7,10 @@
 #   <vectorcraft-ref>  a branch, tag or commit of storytold/vectorcraft (default: main)
 #   <rc-number>        N in X.Y.Z-rc.N (default: one more than the highest vX.Y.Z-rc.* tag or
 #                      release of this repository, drafts included)
-#   --version X.Y.Z    the version the candidate is for (default: the version in VectorCraft's
-#                      Cargo.toml at that commit, or the next minor version when
-#                      storytold/vectorcraft has already released that version)
-#   --dry-run          push to `rc-dry-run` instead: every platform is built, nothing is signed and
-#                      no release is made
+#   --version X.Y.Z    the version the candidate is for (default: the minor version after the
+#                      version in VectorCraft's Cargo.toml at that commit, so 0.25.3 gives 0.26.0)
+#   --dry-run          push to `rc-dry-run` instead: every platform except macOS is built, nothing
+#                      is signed and no release is made
 #
 # Run it from a clone of this repository, with the branch checked out whose
 # .github/workflows/rc-release.yml should build the candidate (normally main, up to date). It
@@ -37,7 +36,7 @@ while [[ $# -gt 0 ]]; do
     --version)
       [[ $# -ge 2 ]] || { echo "--version needs a value" >&2; exit 2; }
       base_version=$2; shift 2 ;;
-    -h | --help) sed -n '2,27p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,26p' "$0"; exit 0 ;;
     -*) echo "unknown option $1" >&2; exit 2 ;;
     *) break ;;
   esac
@@ -73,12 +72,8 @@ if [[ -z $base_version ]]; then
   cargo=$(git show "$sha:Cargo.toml" | sed -n '/^\[workspace\.package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
   cargo=${cargo%%-*}
   [[ $cargo =~ $semver ]] || { echo "could not read the version from VectorCraft's Cargo.toml at $sha: $cargo" >&2; exit 1; }
-  if gh api "repos/$upstream/releases/tags/v$cargo" --jq .tag_name >/dev/null 2>&1; then
-    base_version="${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 1)).0"
-    echo "VectorCraft $cargo is released already; the candidate is for $base_version"
-  else
-    base_version=$cargo
-  fi
+  base_version="${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 1)).0"
+  echo "VectorCraft's Cargo.toml has $cargo; the candidate is for $base_version"
 fi
 [[ $base_version =~ $semver ]] || { echo "--version must look like 0.26.0, not $base_version" >&2; exit 2; }
 if [[ -z $rc ]]; then

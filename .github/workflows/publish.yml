@@ -178,6 +178,9 @@ jobs:
     needs: [compare, build]
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    outputs:
+      # true when this run published the commit and the site check passed.
+      checked: ${{ steps.check.outcome == 'success' }}
     env:
       SHA: ${{ needs.compare.outputs.sha }}
     steps:
@@ -314,6 +317,38 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: scripts/cleanup.sh "$BUCKET"
+
+  # Cuts the next release candidate from the commit this run published (scripts/cut-rc.sh). The push
+  # to `release` carries workflow files, so it needs RC_PUSH_TOKEN, a token that may write
+  # workflows; without it the job skips the cut with a notice.
+  rc:
+    needs: [compare, publish]
+    if: needs.publish.outputs.checked == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: rc-cut
+      cancel-in-progress: false
+    env:
+      SHA: ${{ needs.compare.outputs.sha }}
+      HAS_TOKEN: ${{ secrets.RC_PUSH_TOKEN != '' }}
+    steps:
+      - name: Check for the push token
+        if: env.HAS_TOKEN != 'true'
+        run: echo "::notice::RC_PUSH_TOKEN is not set; no release candidate is cut for $SHA."
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.HAS_TOKEN == 'true'
+        with:
+          token: ${{ secrets.RC_PUSH_TOKEN }}
+      - name: Cut the release candidate
+        if: env.HAS_TOKEN == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.RC_PUSH_TOKEN }}
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: scripts/cut-rc.sh "$SHA"
 
   # On runs that build nothing, retries the deletions an earlier run could not finish.
   cleanup:

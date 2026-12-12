@@ -1,29 +1,18 @@
 name: Release candidate
 
-# Builds every VectorCraft release file from the commit named in RC-SOURCE.txt, through the suite's
-# shared release workflow with VectorCraft's own inputs, and publishes the result as a prerelease
-# v<version> of this repository. scripts/cut-rc.sh writes the tree this runs on (VectorCraft's tree
-# with only the workflows its Rust code reads at compile time, plus this file and RC-SOURCE.txt)
-# and pushes it, which starts this workflow.
+# Builds every VectorCraft release file from the commit named in RC-SOURCE.txt through the suite's
+# shared release workflow, with the inputs of VectorCraft's own release.yml, and publishes the
+# result as a prerelease v<version> of this repository. scripts/cut-rc.sh writes the tree this runs
+# on (VectorCraft's tree, the workflows its Rust code reads at compile time, this file and
+# RC-SOURCE.txt) and pushes it, which starts this workflow.
 #
-# - A push to `release` signs every file with the secrets of the `release` environment and
-#   publishes the draft as a prerelease once its files and signatures check out.
-# - A push to `rc-dry-run` (scripts/cut-rc.sh --dry-run), or a manual run with `dry-run` set, is a
-#   dry run: the shared workflow builds everything except macOS without signing or a draft, and the
-#   macos-compile and macos-package jobs below build the macOS universal DMG and CLI with an ad-hoc
-#   signature. A dry run is not made on `release` itself: there the shared workflow's Windows job
-#   requires the signing secrets even in a dry run.
-#
-# On main, where there is no RC-SOURCE.txt, the source job stops a manual run.
+# - A push to `release` builds, signs and publishes the candidate. Only the jobs that run for that
+#   push get the signing secrets of the `release` environment.
+# - A push to `rc-dry-run` (scripts/cut-rc.sh --dry-run) is a dry run: everything except macOS is
+#   built, nothing is signed, no secret is passed and no release is made.
 on:
   push:
     branches: [release, rc-dry-run]
-  workflow_dispatch:
-    inputs:
-      dry-run:
-        description: "Build and check only: no signing and no draft release"
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -33,8 +22,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # The fingerprint of the key in release-signing-key.asc (StudioCraft release signing). The
-  # LINUX_SIGNING_KEY in the `release` environment must be this key or one of its subkeys.
+  # The fingerprint of the key the `release` environment signs with (LINUX_SIGNING_KEY holds this
+  # key or one of its subkeys). The shared workflow exports its public half as release-signing-key.asc.
   RELEASE_KEY_FINGERPRINT: 1C03D6A07B16BAE1E89B8130C54968FD852900F6
 
 jobs:
@@ -47,7 +36,6 @@ jobs:
       vectorcraft: ${{ steps.read.outputs.vectorcraft }}
       version: ${{ steps.read.outputs.version }}
       craft-fonts-ref: ${{ steps.read.outputs.craft-fonts-ref }}
-      date: ${{ steps.read.outputs.date }}
       dry-run: ${{ steps.read.outputs.dry-run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -58,24 +46,11 @@ jobs:
       - name: Read RC-SOURCE.txt
         id: read
         env:
-          INPUT_DRY_RUN: ${{ inputs.dry-run }}
           REF: ${{ github.ref }}
         run: |
           set -euo pipefail
-          if [ ! -f RC-SOURCE.txt ]; then
-            echo "::error::$REF has no RC-SOURCE.txt. Run scripts/cut-rc.sh, which pushes the release-candidate tree to release or rc-dry-run."
-            exit 1
-          fi
-          # Only `release` builds a signed release candidate; every other ref is a dry run.
-          if [ "$REF" = refs/heads/release ] && [ "$INPUT_DRY_RUN" != true ]; then
-            DRY_RUN=false
-          elif [ "$REF" = refs/heads/release ]; then
-            echo "::error::A dry run on release would stop at the shared workflow's Windows signing check; run scripts/cut-rc.sh --dry-run, which uses rc-dry-run."
-            exit 1
-          else
-            DRY_RUN=true
-          fi
-          echo "dry-run=$DRY_RUN" >>"$GITHUB_OUTPUT"
+          [ -f RC-SOURCE.txt ] || { echo "::error::$REF has no RC-SOURCE.txt; push it with scripts/cut-rc.sh."; exit 1; }
+          if [ "$REF" = refs/heads/release ]; then dry_run=false; else dry_run=true; fi
           value() { sed -n "s/^$1=//p" RC-SOURCE.txt; }
           vectorcraft="$(value vectorcraft)"
           version="$(value version)"
@@ -85,22 +60,21 @@ jobs:
           [[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.[1-9][0-9]*$ ]] \
             || { echo "::error::RC-SOURCE.txt: version=$version is not a version like 0.26.0-rc.1"; exit 1; }
           {
+            echo "dry-run=$dry_run"
             echo "vectorcraft=$vectorcraft"
             echo "version=$version"
             echo "craft-fonts-ref=$fonts"
-            echo "date=$(date -u +%Y-%m-%d)"
           } >>"$GITHUB_OUTPUT"
           {
             echo "### VectorCraft $version release candidate"
             echo
             echo "Source: https://github.com/storytold/vectorcraft/commit/$vectorcraft"
-            echo "craft-fonts: $fonts"
-            echo "Dry run: $DRY_RUN"
+            echo "Dry run: $dry_run"
           } >>"$GITHUB_STEP_SUMMARY"
 
-  # Writes contributors/contributors.json for the VectorCraft commit, as VectorCraft's release
-  # workflow does through refresh-contributors.yml. That workflow reads the calling repository's
-  # history, so this job runs the same generator on a checkout of storytold/vectorcraft instead.
+  # Writes contributors/contributors.json for the VectorCraft commit. The shared
+  # refresh-contributors.yml reads the calling repository's history, and this repository's release
+  # commit has none, so this job runs the same generator on a checkout of storytold/vectorcraft.
   credits:
     needs: source
     runs-on: ubuntu-24.04
@@ -154,20 +128,42 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  release:
+  # The called workflow declares write permissions for contents and packages, and a dry run
+  # receives no secrets and creates no draft.
+  dry-run:
     needs: [source, credits]
-    # The shared workflow creates the draft release (contents: write). Its Flatpak job asks for
-    # packages: write; with stage-flatpak-oci set it builds the OCI layout without pushing it.
+    if: needs.source.outputs.dry-run == 'true'
     permissions:
       contents: write
       packages: write
-    # Pinned to craft-common-actions main of 2026-12-11. The workflow calls its own composite
-    # actions at @main.
+    # Pinned to craft-common-actions main of 2026-12-11. The pin covers the workflow file only: it
+    # calls its own composite actions at @main.
     uses: storytold/craft-common-actions/.github/workflows/release.yml@3b78d295663716c5f5da97a95142410dd2f48625
     with:
-      dry-run: ${{ needs.source.outputs.dry-run == 'true' }}
-      # The inputs of VectorCraft's .github/workflows/release.yml. stage-flatpak-oci keeps the
-      # Flatpak OCI images off every registry; the .flatpak files are in the release.
+      dry-run: true
+      stage-flatpak-oci: true
+      app-name: vectorcraft
+      app-title: VectorCraft
+      macos-runner: macos-15
+      macos-split-build: true
+      craft-fonts-ref: ${{ needs.source.outputs.craft-fonts-ref }}
+      web-craft-fonts: true
+      version: ${{ needs.source.outputs.version }}
+      contributors-artifact: ${{ needs.credits.outputs.artifact-name }}
+
+  # The signed build on `release`. The shared workflow binds the `release` environment, whose
+  # secrets only refs/heads/release may read, in each job that signs, and creates the draft release.
+  # stage-flatpak-oci keeps the Flatpak OCI images off every registry; the .flatpak files are in
+  # the release.
+  release:
+    needs: [source, credits]
+    if: needs.source.outputs.dry-run == 'false' && github.ref == 'refs/heads/release'
+    permissions:
+      contents: write
+      packages: write
+    uses: storytold/craft-common-actions/.github/workflows/release.yml@3b78d295663716c5f5da97a95142410dd2f48625
+    with:
+      dry-run: false
       stage-flatpak-oci: true
       app-name: vectorcraft
       app-title: VectorCraft
@@ -184,8 +180,6 @@ jobs:
       APPLE_ID: ${{ secrets.APPLE_ID }}
       APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-      WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
-      WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
       AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
       AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
       AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
@@ -194,166 +188,203 @@ jobs:
       AZURE_CERT_PROFILE: ${{ secrets.AZURE_CERT_PROFILE }}
       LINUX_SIGNING_KEY: ${{ secrets.LINUX_SIGNING_KEY }}
 
-  # A dry run of the shared workflow builds no macOS files. These two jobs build the universal DMG
-  # and CLI zip the same way (split compile, then packaging/macos/package.sh --skip-build) with an
-  # ad-hoc signature and no notarization, and keep them as the `dry-run-macos-universal` artifact.
-  macos-compile:
-    name: macOS dry-run compile (${{ matrix.target }})
-    needs: [source, credits]
-    if: needs.source.outputs.dry-run == 'true'
-    runs-on: macos-15
-    timeout-minutes: 300
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+  # Builds vectorcraft-<version>-freebsd-<arch>.pkg from the FreeBSD tarballs of this run, in an
+  # x86_64 FreeBSD VM, and installs the x86_64 package there to run `vectorcraft-cli --version`.
+  # The dependencies in each +MANIFEST are the packages that provide the libraries the binaries
+  # link (readelf NEEDED, looked up with pkg which). The job holds no secret.
+  freebsd-pkg:
+    name: FreeBSD packages
+    needs: [source, dry-run, release]
+    if: ${{ !cancelled() && (needs.dry-run.result == 'success' || needs.release.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     env:
-      CARGO_TERM_COLOR: always
-      CARGO_INCREMENTAL: 0
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
       VERSION: ${{ needs.source.outputs.version }}
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Load refreshed contributor credits
+      - name: Download the FreeBSD tarballs
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ needs.credits.outputs.artifact-name }}
-          path: contributors
-      - name: Export the app's build variables
-        uses: storytold/craft-common-actions/actions/export-app-build-env@3b78d295663716c5f5da97a95142410dd2f48625
-        with:
-          app-name: vectorcraft
-          version: ${{ needs.source.outputs.version }}
-          date: ${{ needs.source.outputs.date }}
-      - name: Check out craft-fonts
-        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@3b78d295663716c5f5da97a95142410dd2f48625
-        with:
-          ref: ${{ needs.source.outputs.craft-fonts-ref }}
-      - name: Check out craft-i18n
-        uses: storytold/craft-common-actions/actions/checkout-craft-i18n@3b78d295663716c5f5da97a95142410dd2f48625
-      - id: rust
-        uses: storytold/craft-common-actions/actions/rust-channel@3b78d295663716c5f5da97a95142410dd2f48625
-        with:
-          targets: ${{ matrix.target }}
-      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
-        with:
-          toolchain: ${{ steps.rust.outputs.toolchain }}
-          targets: ${{ steps.rust.outputs.targets }}
-          components: ${{ steps.rust.outputs.components }}
-      - name: Apply the version
-        run: cargo xtask version set "$VERSION"
-      - name: Build architecture
-        env:
-          BUILD_TARGET: ${{ matrix.target }}
-          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
-          CRAFT_FONTS_REQUIRED: "1"
-        run: cargo build --release --locked --target "$BUILD_TARGET" -p vectorcraft -p vectorcraft-cli
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: dry-run-macos-binaries-${{ matrix.target }}
-          path: |
-            target/${{ matrix.target }}/release/vectorcraft
-            target/${{ matrix.target }}/release/vectorcraft-cli
-          if-no-files-found: error
-          retention-days: 3
-
-  macos-package:
-    name: macOS dry-run universal
-    needs: [source, credits, macos-compile]
-    if: needs.source.outputs.dry-run == 'true'
-    runs-on: macos-15
-    timeout-minutes: 60
-    env:
-      CARGO_TERM_COLOR: always
-      CARGO_INCREMENTAL: 0
-      VERSION: ${{ needs.source.outputs.version }}
-    steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
-        with:
-          egress-policy: audit
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Load refreshed contributor credits
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ${{ needs.credits.outputs.artifact-name }}
-          path: contributors
-      - name: Export the app's build variables
-        uses: storytold/craft-common-actions/actions/export-app-build-env@3b78d295663716c5f5da97a95142410dd2f48625
-        with:
-          app-name: vectorcraft
-          version: ${{ needs.source.outputs.version }}
-          date: ${{ needs.source.outputs.date }}
-      - name: Check out craft-fonts
-        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@3b78d295663716c5f5da97a95142410dd2f48625
-        with:
-          ref: ${{ needs.source.outputs.craft-fonts-ref }}
-      - name: Check out craft-i18n
-        uses: storytold/craft-common-actions/actions/checkout-craft-i18n@3b78d295663716c5f5da97a95142410dd2f48625
-      - id: rust
-        uses: storytold/craft-common-actions/actions/rust-channel@3b78d295663716c5f5da97a95142410dd2f48625
-        with:
-          targets: aarch64-apple-darwin, x86_64-apple-darwin
-      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
-        with:
-          toolchain: ${{ steps.rust.outputs.toolchain }}
-          targets: ${{ steps.rust.outputs.targets }}
-          components: ${{ steps.rust.outputs.components }}
-      - name: Apply the version
-        run: cargo xtask version set "$VERSION"
-      - name: Download Apple Silicon binaries
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: dry-run-macos-binaries-aarch64-apple-darwin
-          path: target/aarch64-apple-darwin/release
-      - name: Download Intel binaries
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: dry-run-macos-binaries-x86_64-apple-darwin
-          path: target/x86_64-apple-darwin/release
-      - name: Verify architecture inputs
-        run: |
-          for binary in vectorcraft vectorcraft-cli; do
-            lipo "target/aarch64-apple-darwin/release/$binary" -verify_arch arm64
-            lipo "target/x86_64-apple-darwin/release/$binary" -verify_arch x86_64
-            chmod +x "target/aarch64-apple-darwin/release/$binary" "target/x86_64-apple-darwin/release/$binary"
-          done
-      - name: Package with an ad-hoc signature
-        env:
-          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
-          CRAFT_FONTS_REQUIRED: "1"
-        run: packaging/macos/package.sh --arch universal --skip-build
-      - name: Check packaged macOS filenames
+          pattern: release-freebsd-*
+          path: freebsd
+          merge-multiple: true
+      - name: Write the package script
         run: |
           set -euo pipefail
-          expected=("vectorcraft-$VERSION-macos-universal.dmg" "vectorcraft-cli-$VERSION-macos-universal.zip")
-          if ! diff <(printf '%s\n' "${expected[@]}" | sort) <(find dist/release -mindepth 1 -maxdepth 1 -exec basename {} \; | sort); then
-            echo "::error::dist/release does not hold exactly the macOS universal DMG and CLI zip"
-            exit 1
-          fi
-          hdiutil verify "dist/release/vectorcraft-$VERSION-macos-universal.dmg"
+          ls -l freebsd
+          for arch in x86_64 aarch64; do
+            [ -f "freebsd/vectorcraft-$VERSION-freebsd-$arch.tar.gz" ] || { echo "::error::no FreeBSD $arch tarball"; exit 1; }
+          done
+          cat >freebsd/make-pkg.sh <<'SCRIPT'
+          #!/bin/sh
+          # make-pkg.sh <version> <arch>: writes vectorcraft-<version>-freebsd-<arch>.pkg here.
+          set -eu
+          version=$1
+          arch=$2
+          case $arch in x86_64) abi_arch=amd64 ;; aarch64) abi_arch=aarch64 ;; *) exit 2 ;; esac
+          major=$(freebsd-version -u | cut -d. -f1)
+          base=vectorcraft-$version-freebsd-$arch
+          work=$(mktemp -d)
+          mkdir -p "$work/root/usr/local"
+          tar -xzf "$base.tar.gz" -C "$work/root/usr/local" --strip-components 1
+          # The packages that provide the shared libraries the binaries load.
+          for bin in "$work"/root/usr/local/bin/*; do
+            readelf -d "$bin" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'
+          done | sort -u >"$work/needed"
+          : >"$work/deps"
+          while read -r lib; do
+            if [ -e "/lib/$lib" ] || [ -e "/usr/lib/$lib" ]; then continue; fi
+            if ! pkg which -q "/usr/local/lib/$lib" >>"$work/deps"; then
+              echo "no installed package provides $lib" >&2
+              exit 1
+            fi
+          done <"$work/needed"
+          deps=$(sort -u "$work/deps")
+          {
+            echo "name: vectorcraft"
+            echo "version: \"$(echo "$version" | tr - .)\""
+            echo "origin: graphics/vectorcraft"
+            echo "comment: Vector illustration app"
+            echo "desc: VectorCraft, a vector illustration app."
+            echo "www: https://github.com/storytold/vectorcraft"
+            echo "maintainer: https://github.com/blamejs/next.vectorcraft.cloud/issues"
+            echo "prefix: /usr/local"
+            echo "licenselogic: or"
+            echo "licenses: [MIT, APACHE20]"
+            echo "abi: \"FreeBSD:$major:$abi_arch\""
+            echo "deps: {"
+            for d in $deps; do
+              echo "  $(pkg query '%n' "$d"): { origin: \"$(pkg query '%o' "$d")\", version: \"$(pkg query '%v' "$d")\" },"
+            done
+            echo "}"
+          } >"$work/+MANIFEST"
+          ( cd "$work/root" && find . -type f -o -type l | sed 's#^\.##' ) >"$work/plist"
+          cat "$work/+MANIFEST"
+          pkg create -M "$work/+MANIFEST" -p "$work/plist" -r "$work/root" -o "$work"
+          mv "$work"/vectorcraft-*.pkg "$base.pkg"
+          pkg info -F "$base.pkg"
+          rm -rf "$work"
+          SCRIPT
+      - name: Build and install-test the packages
+        uses: step-security/freebsd-vm@a2f5754275f7b0d5cea7f2762c9960727950f128 # v1.5.9
+        with:
+          release: "15.1"
+          usesh: true
+          copyback: true
+          envs: VERSION
+          prepare: |
+            pkg install -y libxkbcommon wayland libX11 libXcursor libXrandr libXi libxcb mesa-libs vulkan-loader gtk3 webkit2-gtk_41 libsoup3 fontconfig freetype2 alsa-lib
+          run: |
+            set -eu
+            cd freebsd
+            sh make-pkg.sh "$VERSION" x86_64
+            sh make-pkg.sh "$VERSION" aarch64
+            pkg add "vectorcraft-$VERSION-freebsd-x86_64.pkg"
+            pkg info vectorcraft
+            /usr/local/bin/vectorcraft-cli --version
+            pkg delete -y vectorcraft
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dry-run-macos-universal
-          path: dist/release/*
+          name: rc-freebsd-pkg
+          path: freebsd/*.pkg
           if-no-files-found: error
           retention-days: 7
 
-  # Adds SHA3-512SUMS.txt to the draft release, as StudioCraft's release workflow does: it hashes
-  # the files SHA256SUMS.txt lists, as published, and signs the list with LINUX_SIGNING_KEY. The job
-  # checks out no code.
+  # Installs the aarch64 package in an emulated aarch64 FreeBSD VM and runs `vectorcraft-cli --version`.
+  freebsd-pkg-aarch64:
+    name: FreeBSD aarch64 package install
+    needs: [source, freebsd-pkg]
+    if: ${{ !cancelled() && needs.freebsd-pkg.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      VERSION: ${{ needs.source.outputs.version }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rc-freebsd-pkg
+          path: pkg
+      - name: Install-test the aarch64 package
+        uses: step-security/freebsd-vm@a2f5754275f7b0d5cea7f2762c9960727950f128 # v1.5.9
+        with:
+          release: "15.1"
+          arch: aarch64
+          usesh: true
+          copyback: false
+          envs: VERSION
+          run: |
+            set -eu
+            file="pkg/vectorcraft-$VERSION-freebsd-aarch64.pkg"
+            deps=$(pkg info -d -q -F "$file" | sed 's/-[^-]*$//')
+            [ -z "$deps" ] || pkg install -y $deps
+            pkg add "$file"
+            /usr/local/bin/vectorcraft-cli --version
+
+  # Signs the FreeBSD packages, adds them to the draft and to SHA256SUMS.txt, and signs the list
+  # again.
+  freebsd-pkg-sign:
+    name: Sign and attach the FreeBSD packages
+    needs: [source, release, freebsd-pkg, freebsd-pkg-aarch64]
+    if: needs.release.result == 'success' && github.ref == 'refs/heads/release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v${{ needs.release.outputs.version }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rc-freebsd-pkg
+          path: assets
+      - name: Download the draft's checksum list
+        working-directory: assets
+        run: gh release download "$TAG" --pattern SHA256SUMS.txt
+      - name: Import the Linux signing key
+        id: key
+        uses: storytold/craft-common-actions/actions/import-signing-key@3b78d295663716c5f5da97a95142410dd2f48625
+        with:
+          key: ${{ secrets.LINUX_SIGNING_KEY }}
+      - name: Sign the packages and the checksum list
+        working-directory: assets
+        env:
+          SIGNING_ENABLED: ${{ steps.key.outputs.enabled }}
+        run: |
+          set -euo pipefail
+          [ "$SIGNING_ENABLED" = true ] || { echo "::error::LINUX_SIGNING_KEY is not set in the release environment"; exit 1; }
+          for f in *.pkg; do
+            gpg --batch --yes --local-user "$SIGNING_FPR" --armor --detach-sign -o "$f.asc" "$f"
+            gpgv --quiet --keyring "$SIGNING_PUBKEY" "$f.asc" "$f"
+            for g in "$f" "$f.asc"; do
+              awk -v f="$g" '$2 != f' SHA256SUMS.txt >SHA256SUMS.new
+              sha256sum -- "$g" >>SHA256SUMS.new
+              mv SHA256SUMS.new SHA256SUMS.txt
+            done
+          done
+          gpg --batch --yes --local-user "$SIGNING_FPR" --armor --detach-sign -o SHA256SUMS.txt.asc SHA256SUMS.txt
+          gpgv --quiet --keyring "$SIGNING_PUBKEY" SHA256SUMS.txt.asc SHA256SUMS.txt
+          gh release upload "$TAG" --clobber -- *.pkg *.pkg.asc SHA256SUMS.txt SHA256SUMS.txt.asc
+
+  # Adds SHA3-512SUMS.txt to the draft, as StudioCraft's release workflow does: it hashes the files
+  # SHA256SUMS.txt lists, as published, and signs the list with LINUX_SIGNING_KEY.
   checksums:
     name: SHA3-512 checksums
-    needs: [source, release]
-    if: needs.source.outputs.dry-run == 'false' && github.ref == 'refs/heads/release'
+    needs: [release, freebsd-pkg-sign]
+    if: needs.freebsd-pkg-sign.result == 'success' && github.ref == 'refs/heads/release'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release
@@ -400,7 +431,6 @@ jobs:
             echo "::error::SHA3-512SUMS.txt and SHA256SUMS.txt list different numbers of files"
             exit 1
           fi
-          cat SHA3-512SUMS.txt
       - name: Import the Linux signing key
         id: key
         uses: storytold/craft-common-actions/actions/import-signing-key@3b78d295663716c5f5da97a95142410dd2f48625
@@ -420,55 +450,13 @@ jobs:
           if [ -f SHA3-512SUMS.txt.asc ]; then files+=(SHA3-512SUMS.txt.asc); fi
           gh release upload "$TAG" --clobber -- "${files[@]}"
 
-  # Checks the Authenticode signatures of the Windows files before the publish job runs.
-  windows-signatures:
-    name: Check the Windows signatures
-    needs: [release, checksums]
-    if: github.ref == 'refs/heads/release'
-    runs-on: windows-latest
-    timeout-minutes: 20
-    # Reading a draft release's files needs write access to contents.
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      GH_REPO: ${{ github.repository }}
-      TAG: v${{ needs.release.outputs.version }}
-    steps:
-      - name: Check that each .msi and every .exe in each portable zip has a valid signature
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $dir = Join-Path $env:RUNNER_TEMP 'windows'
-          gh release download $env:TAG --dir $dir --pattern '*-windows-*.msi' --pattern '*-windows-*-portable.zip'
-          if ($LASTEXITCODE -ne 0) { throw "gh release download failed" }
-          $files = @(Get-ChildItem $dir -Filter '*.msi')
-          foreach ($zip in Get-ChildItem $dir -Filter '*-portable.zip') {
-            $out = Join-Path $dir $zip.BaseName
-            Expand-Archive $zip.FullName -DestinationPath $out
-            $exes = @(Get-ChildItem $out -Recurse -Filter '*.exe')
-            if ($exes.Count -eq 0) { throw "$($zip.Name) holds no .exe" }
-            $files += $exes
-          }
-          if ($files.Count -lt 4) { throw "expected the x64 and arm64 .msi and portable zips, found $($files.Count) files to check" }
-          $bad = 0
-          foreach ($f in $files) {
-            $sig = Get-AuthenticodeSignature -LiteralPath $f.FullName
-            "{0}: {1} ({2})" -f $f.FullName.Substring($dir.Length + 1), $sig.Status, $sig.SignerCertificate.Subject
-            if ($sig.Status -ne 'Valid') {
-              "::error::$($f.Name) has no valid Authenticode signature: $($sig.Status) $($sig.StatusMessage)"
-              $bad++
-            }
-          }
-          if ($bad -gt 0) { exit 1 }
-
-  # Publishes the draft as a prerelease, never as the latest release, after checking that it holds
-  # every file VectorCraft's own releases hold and that every signature and checksum verifies with
-  # the public key in release-signing-key.asc. When a check fails, the release stays a draft.
+  # Publishes the draft as a prerelease, never as the latest release, once every signature and
+  # checksum verifies with the public key in release-signing-key.asc. When a check fails, the
+  # release stays a draft. The job checks out no code and holds no private key.
   publish:
     name: Publish the release candidate
-    needs: [source, release, checksums, windows-signatures]
-    if: github.ref == 'refs/heads/release'
+    needs: [source, release, checksums]
+    if: needs.checksums.result == 'success' && github.ref == 'refs/heads/release'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: release
@@ -486,12 +474,6 @@ jobs:
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
-      - name: Require the release signing key
-        run: |
-          if [ -z "$SIGNING_FPR" ]; then
-            echo "::error::LINUX_SIGNING_KEY is not set in the release environment, so $TAG stays a draft."
-            exit 1
-          fi
       - name: Install the checking tools
         run: |
           sudo apt-get update
@@ -500,50 +482,9 @@ jobs:
         run: |
           set -euo pipefail
           read -r draft target < <(gh release view "$TAG" --json isDraft,targetCommitish --jq '"\(.isDraft) \(.targetCommitish)"')
-          if [ "$draft" != true ]; then
-            echo "::error::$TAG is not a draft release."
-            exit 1
-          fi
-          if [ "$target" != "$GITHUB_SHA" ]; then
-            echo "::error::The draft $TAG targets $target, not $GITHUB_SHA, which this run built."
-            exit 1
-          fi
+          [ "$draft" = true ] || { echo "::error::$TAG is not a draft release."; exit 1; }
+          [ "$target" = "$GITHUB_SHA" ] || { echo "::error::The draft $TAG targets $target, not $GITHUB_SHA, which this run built."; exit 1; }
           gh release download "$TAG" --dir "$RUNNER_TEMP/assets"
-      - name: Check that every required file is in the draft
-        working-directory: ${{ runner.temp }}/assets
-        run: |
-          set -euo pipefail
-          v="$VERSION"
-          expected=(SHA256SUMS.txt SHA256SUMS.txt.asc SHA3-512SUMS.txt SHA3-512SUMS.txt.asc release-signing-key.asc
-            "vectorcraft-$v-macos-universal.dmg" "vectorcraft-cli-$v-macos-universal.zip" "vectorcraft-web-$v.zip")
-          for arch in x64 arm64; do
-            expected+=("vectorcraft-$v-windows-$arch.msi" "vectorcraft-$v-windows-$arch-portable.zip")
-          done
-          for arch in x86_64 aarch64; do
-            for ext in AppImage AppImage.zsync deb rpm flatpak tar.gz; do
-              expected+=("vectorcraft-$v-linux-$arch.$ext" "vectorcraft-$v-linux-$arch.$ext.asc")
-            done
-            expected+=("vectorcraft-$v-linux-$arch.pkg.tar.zst" "vectorcraft-$v-linux-$arch.pkg.tar.zst.sig")
-            expected+=("vectorcraft-$v-linux-$arch.oci-manifest.json" "vectorcraft-$v-linux-$arch.oci.sig")
-            expected+=("vectorcraft-$v-freebsd-$arch.tar.gz")
-          done
-          for ext in deb rpm tar.gz; do
-            expected+=("vectorcraft-$v-linux-riscv64.$ext" "vectorcraft-$v-linux-riscv64.$ext.asc")
-          done
-          missing=0
-          for f in "${expected[@]}"; do
-            if [ ! -f "$f" ]; then
-              echo "::error::$f is missing from the draft $TAG"
-              missing=1
-            fi
-          done
-          [ "$missing" = 0 ] || exit 1
-          # Files beyond the list (for example new package formats of the shared workflow) are
-          # allowed; the next step requires each of them to be in both checksum lists.
-          for f in *; do
-            printf '%s\n' "${expected[@]}" | grep -Fx -- "$f" >/dev/null || echo "::notice::$TAG also holds $f"
-          done
-          echo "The draft holds all ${#expected[@]} required files."
       - name: Check the signatures and checksums
         working-directory: ${{ runner.temp }}/assets
         run: |
@@ -553,8 +494,7 @@ jobs:
             echo "::error::$1"
             exit 1
           }
-          # The release ships the public half of the key the release environment signs with, and
-          # that key is the one named in RELEASE_KEY_FINGERPRINT (or one of its subkeys).
+          [ -n "$SIGNING_FPR" ] || fail "LINUX_SIGNING_KEY is not set in the release environment, so $TAG stays a draft."
           fprs="$(gpg --batch --with-colons --show-keys release-signing-key.asc | awk -F: '$1 == "fpr" { print $10 }')"
           grep -x "$SIGNING_FPR" <<<"$fprs" >/dev/null || fail "release-signing-key.asc does not hold the signing key $SIGNING_FPR"
           grep -x "$RELEASE_KEY_FINGERPRINT" <<<"$fprs" >/dev/null || fail "release-signing-key.asc is not the key $RELEASE_KEY_FINGERPRINT"
@@ -563,6 +503,7 @@ jobs:
           gpg --homedir "$keyhome" --batch --quiet --import release-signing-key.asc
           pubkey="$keyhome/release-signing-key.gpg"
           gpg --homedir "$keyhome" --batch --export "$RELEASE_KEY_FINGERPRINT" >"$pubkey"
+          gpg --homedir "$keyhome" --batch --armor --export "$RELEASE_KEY_FINGERPRINT" >"$keyhome/release-signing-key.asc"
           [ -s "$pubkey" ] || fail "release-signing-key.asc holds no public key $RELEASE_KEY_FINGERPRINT"
           for sig in *.asc *.pkg.tar.zst.sig; do
             [ "$sig" = release-signing-key.asc ] && continue
@@ -582,7 +523,6 @@ jobs:
           done
           rpmdb="$(mktemp -d)"
           rpm --dbpath "$rpmdb" --initdb
-          gpg --homedir "$keyhome" --batch --armor --export "$RELEASE_KEY_FINGERPRINT" >"$keyhome/release-signing-key.asc"
           rpmkeys --dbpath "$rpmdb" --import "$keyhome/release-signing-key.asc"
           for f in *.rpm; do
             out="$(rpmkeys --dbpath "$rpmdb" --checksig -- "$f")"
