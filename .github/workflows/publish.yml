@@ -329,6 +329,7 @@ jobs:
     concurrency:
       group: rc-cut
       cancel-in-progress: false
+      queue: max
     env:
       SHA: ${{ needs.compare.outputs.sha }}
       HAS_TOKEN: ${{ secrets.RC_PUSH_TOKEN != '' }}

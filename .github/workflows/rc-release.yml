@@ -20,6 +20,7 @@ permissions:
 concurrency:
   group: rc-${{ github.ref }}
   cancel-in-progress: false
+  queue: max
 
 env:
   # The fingerprint of the key the `release` environment signs with (LINUX_SIGNING_KEY holds this
@@ -354,6 +355,12 @@ jobs:
           read -r draft target < <(gh release view "$TAG" --json isDraft,targetCommitish --jq '"\(.isDraft) \(.targetCommitish)"')
           [ "$draft" = true ] || { echo "::error::$TAG is not a draft release."; exit 1; }
           [ "$target" = "$GITHUB_SHA" ] || { echo "::error::The draft $TAG targets $target, not $GITHUB_SHA, which this run built."; exit 1; }
+          # A tag that already exists keeps its commit when the draft is published.
+          refs="$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq '.[].ref')"
+          if grep -qx "refs/tags/$TAG" <<<"$refs"; then
+            tagged="$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha)"
+            [ "$tagged" = "$GITHUB_SHA" ] || { echo "::error::The tag $TAG points at $tagged, not $GITHUB_SHA, which this run built."; exit 1; }
+          fi
           gh release download "$TAG" --dir "$RUNNER_TEMP/assets"
       - name: Check the signatures and checksums
         working-directory: ${{ runner.temp }}/assets
