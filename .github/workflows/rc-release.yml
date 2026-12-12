@@ -332,7 +332,10 @@ jobs:
   freebsd-pkg-sign:
     name: Sign and attach the FreeBSD packages
     needs: [source, release, freebsd-pkg, freebsd-pkg-aarch64]
-    if: needs.release.result == 'success' && github.ref == 'refs/heads/release'
+    if: >-
+      ${{ !failure() && !cancelled() && github.ref == 'refs/heads/release'
+      && needs.source.result == 'success' && needs.release.result == 'success'
+      && needs.freebsd-pkg.result == 'success' && needs.freebsd-pkg-aarch64.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release
@@ -384,7 +387,9 @@ jobs:
   checksums:
     name: SHA3-512 checksums
     needs: [release, freebsd-pkg-sign]
-    if: needs.freebsd-pkg-sign.result == 'success' && github.ref == 'refs/heads/release'
+    if: >-
+      ${{ !failure() && !cancelled() && github.ref == 'refs/heads/release'
+      && needs.release.result == 'success' && needs.freebsd-pkg-sign.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release
@@ -456,7 +461,10 @@ jobs:
   publish:
     name: Publish the release candidate
     needs: [source, release, checksums]
-    if: needs.checksums.result == 'success' && github.ref == 'refs/heads/release'
+    if: >-
+      ${{ !failure() && !cancelled() && github.ref == 'refs/heads/release'
+      && needs.source.result == 'success' && needs.release.result == 'success'
+      && needs.checksums.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: release

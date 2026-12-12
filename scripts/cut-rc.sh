@@ -5,8 +5,9 @@
 # Usage: scripts/cut-rc.sh [--dry-run] [--version X.Y.Z] [<vectorcraft-ref> [<rc-number>]]
 #
 #   <vectorcraft-ref>  a branch, tag or commit of storytold/vectorcraft (default: main)
-#   <rc-number>        N in X.Y.Z-rc.N (default: one more than the highest vX.Y.Z-rc.* tag or
-#                      release of this repository, drafts included)
+#   <rc-number>        N in X.Y.Z-rc.N (default: one more than the highest candidate number for
+#                      X.Y.Z in this repository's vX.Y.Z-rc.* tags, releases including drafts,
+#                      and RC-SOURCE.txt at the tip of the release branch)
 #   --version X.Y.Z    the version the candidate is for (default: the minor version after the
 #                      version in VectorCraft's Cargo.toml at that commit, so 0.25.3 gives 0.26.0)
 #   --dry-run          push to `rc-dry-run` instead: every platform except macOS is built, nothing
@@ -36,7 +37,7 @@ while [[ $# -gt 0 ]]; do
     --version)
       [[ $# -ge 2 ]] || { echo "--version needs a value" >&2; exit 2; }
       base_version=$2; shift 2 ;;
-    -h | --help) sed -n '2,26p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,27p' "$0"; exit 0 ;;
     -*) echo "unknown option $1" >&2; exit 2 ;;
     *) break ;;
   esac
@@ -77,15 +78,26 @@ if [[ -z $base_version ]]; then
 fi
 [[ $base_version =~ $semver ]] || { echo "--version must look like 0.26.0, not $base_version" >&2; exit 2; }
 if [[ -z $rc ]]; then
+  tags=$(gh api --paginate "repos/$repo/tags" --jq '.[].name') || {
+    echo "could not list tags in $repo" >&2; exit 1
+  }
+  releases=$(gh api --paginate "repos/$repo/releases" --jq '.[].tag_name') || {
+    echo "could not list releases in $repo" >&2; exit 1
+  }
+  release_tag=
+  if release_source=$(gh api "repos/$repo/contents/RC-SOURCE.txt?ref=release" \
+    -H 'Accept: application/vnd.github.raw+json' 2>&1); then
+    release_tag=$(sed -n 's/^version=/v/p' <<<"$release_source")
+  elif ! grep -qE '\(HTTP 404\)$' <<<"$release_source"; then
+    printf 'could not read RC-SOURCE.txt on the release branch of %s\n%s\n' "$repo" "$release_source" >&2
+    exit 1
+  fi
   highest=0
   while read -r name; do
     [[ $name == "v$base_version-rc."* ]] || continue
     n=${name#"v$base_version-rc."}
     if [[ $n =~ ^[1-9][0-9]*$ ]] && (( n > highest )); then highest=$n; fi
-  done < <(
-    gh api --paginate "repos/$repo/tags" --jq '.[].name'
-    gh api --paginate "repos/$repo/releases" --jq '.[].tag_name'
-  )
+  done <<<"$tags"$'\n'"$releases"$'\n'"$release_tag"
   rc=$((highest + 1))
 fi
 [[ $rc =~ ^[1-9][0-9]*$ ]] || { echo "the rc number must be a whole number from 1, not $rc" >&2; exit 2; }
