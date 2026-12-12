@@ -2,8 +2,9 @@ name: Release candidate
 
 # Builds every VectorCraft release file from the commit named in RC-SOURCE.txt, through the suite's
 # shared release workflow with VectorCraft's own inputs, and publishes the result as a prerelease
-# v<version> of this repository. scripts/cut-rc.sh writes the tree this runs on (VectorCraft's tree,
-# without its workflows, plus this file and RC-SOURCE.txt) and pushes it, which starts this workflow.
+# v<version> of this repository. scripts/cut-rc.sh writes the tree this runs on (VectorCraft's tree
+# with only the workflows its Rust code reads at compile time, plus this file and RC-SOURCE.txt)
+# and pushes it, which starts this workflow.
 #
 # - A push to `release` signs every file with the secrets of the `release` environment and
 #   publishes the draft as a prerelease once its files and signatures check out.

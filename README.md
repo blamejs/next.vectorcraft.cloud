@@ -60,9 +60,12 @@ VectorCraft has released that version already (0.25.3 gives 0.26.0); `--version 
 The rc number defaults to one more than the highest existing `v<version>-rc.*` tag or release.
 
 The script pushes a commit with no parent to the `release` branch: VectorCraft's tree at that
-commit, without VectorCraft's own workflows, plus `.github/workflows/rc-release.yml` from the
-checked-out commit and `RC-SOURCE.txt`, which names the VectorCraft commit, the version and the
-craft-fonts commit pinned in VectorCraft's `release.yml`. The push starts `rc-release.yml`, which
+commit, plus `.github/workflows/rc-release.yml` from the checked-out commit and `RC-SOURCE.txt`,
+which names the VectorCraft commit, the version and the craft-fonts commit pinned in VectorCraft's
+`release.yml`. VectorCraft's own workflows are removed, except the ones its Rust code reads at
+compile time (`ci.yml`, which xtask reads). The script stops before pushing when one of those could
+start a run in this repository: when its `on:` block names `release`, `rc-dry-run` or
+`workflow_run`, or has a push trigger without a `branches` filter. The push starts `rc-release.yml`, which
 calls the shared release workflow of storytold/craft-common-actions (pinned to a commit) with
 VectorCraft's inputs. The files appear in a draft release `v<version>-rc.<n>`. When every required
 file is there and every signature and checksum verifies, the `publish` job publishes the draft as a

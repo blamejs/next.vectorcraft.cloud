@@ -18,11 +18,13 @@
 # needs git and an authenticated gh, and pushes with your own git credentials: a workflow's
 # GITHUB_TOKEN may not push workflow files.
 #
-# The pushed commit has no parent. Its tree is VectorCraft's tree at the commit with every file
-# under .github/workflows removed (VectorCraft's own release.yml also runs on pushes to
-# `release`), plus .github/workflows/rc-release.yml from HEAD and RC-SOURCE.txt, which names the
-# VectorCraft commit, the version and the craft-fonts commit pinned in VectorCraft's release.yml.
-# The working tree and the index are not changed.
+# The pushed commit has no parent. Its tree is VectorCraft's tree at the commit, plus
+# .github/workflows/rc-release.yml from HEAD and RC-SOURCE.txt, which names the VectorCraft commit,
+# the version and the craft-fonts commit pinned in VectorCraft's release.yml. VectorCraft's
+# workflows are removed (its release.yml also runs on pushes to `release`), except the ones its
+# Rust code reads at compile time (xtask reads ci.yml). The script stops when one of those could
+# start a run here: when its `on:` block names release, rc-dry-run or workflow_run, or has a push
+# trigger without a branches filter. The working tree and the index are not changed.
 set -euo pipefail
 
 upstream=storytold/vectorcraft
@@ -35,7 +37,7 @@ while [[ $# -gt 0 ]]; do
     --version)
       [[ $# -ge 2 ]] || { echo "--version needs a value" >&2; exit 2; }
       base_version=$2; shift 2 ;;
-    -h | --help) sed -n '2,25p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,27p' "$0"; exit 0 ;;
     -*) echo "unknown option $1" >&2; exit 2 ;;
     *) break ;;
   esac
@@ -82,6 +84,7 @@ fi
 if [[ -z $rc ]]; then
   highest=0
   while read -r name; do
+    [[ $name == "v$base_version-rc."* ]] || continue
     n=${name#"v$base_version-rc."}
     if [[ $n =~ ^[1-9][0-9]*$ ]] && (( n > highest )); then highest=$n; fi
   done < <(
@@ -97,13 +100,38 @@ if [[ $dry_run == false ]] && gh release view "v$version" --repo "$repo" --json 
   exit 1
 fi
 
-# The tree: VectorCraft's, without its workflows, with rc-release.yml and RC-SOURCE.txt.
+# The VectorCraft workflows that its Rust code reads with include_str! or include_bytes!.
+kept=()
+while read -r path; do
+  [[ -n $path ]] || continue
+  [[ $path != "$workflow" ]] || { echo "VectorCraft's Rust code reads $path, which this script replaces" >&2; exit 1; }
+  git cat-file -e "$sha:$path" 2>/dev/null || { echo "VectorCraft's Rust code reads $path, which is not in $sha" >&2; exit 1; }
+  # The top-level on: block, from the `on:` line to the next top-level key.
+  on=$(git show "$sha:$path" | sed 's/[[:space:]]*#.*//' | awk '/^on[[:space:]]*:/ { p = 1; print; next } p && /^[^[:space:]]/ { exit } p')
+  [[ -n $on ]] || { echo "$path has no on: block" >&2; exit 1; }
+  if grep -qwE 'release|rc-dry-run|workflow_run' <<<"$on" \
+    || { grep -qw push <<<"$on" && ! grep -qE '^[[:space:]]+branches[[:space:]]*:' <<<"$on"; }; then
+    echo "$path could start a run in this repository; its triggers:" >&2
+    printf '%s\n' "$on" >&2
+    exit 1
+  fi
+  kept+=("$path")
+  echo "Keeping VectorCraft's $path, which its Rust code reads at compile time"
+done < <(
+  git grep -h -o -E 'include_(str|bytes)!\("[^"]*\.github/workflows/[^"]+"' "$sha" -- '*.rs' \
+    | sed -E 's#.*(\.github/workflows/[^"]+)"$#\1#' | sort -u || true
+)
+
+# The tree: VectorCraft's, without the other workflows, with rc-release.yml and RC-SOURCE.txt.
 index=$(mktemp)
 trap 'rm -f "$index"' EXIT
 export GIT_INDEX_FILE=$index
 git read-tree "$sha^{tree}"
 # -f: the temporary index is compared with this checkout's files, which it does not come from.
 git rm --cached -r -q -f --ignore-unmatch -- .github/workflows
+for path in "${kept[@]}"; do
+  git update-index --add --cacheinfo "100644,$(git rev-parse "$sha:$path"),$path"
+done
 workflow_blob=$(git rev-parse "HEAD:$workflow")
 source_blob=$(printf 'vectorcraft=%s\nversion=%s\ncraft-fonts-ref=%s\n' "$sha" "$version" "$fonts" | git hash-object -w --stdin)
 git update-index --add --cacheinfo "100644,$workflow_blob,$workflow"
