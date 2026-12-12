@@ -292,6 +292,12 @@ jobs:
           app-name: vectorcraft
           version: ${{ needs.source.outputs.version }}
           date: ${{ needs.source.outputs.date }}
+      - name: Check out craft-fonts
+        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@3b78d295663716c5f5da97a95142410dd2f48625
+        with:
+          ref: ${{ needs.source.outputs.craft-fonts-ref }}
+      - name: Check out craft-i18n
+        uses: storytold/craft-common-actions/actions/checkout-craft-i18n@3b78d295663716c5f5da97a95142410dd2f48625
       - id: rust
         uses: storytold/craft-common-actions/actions/rust-channel@3b78d295663716c5f5da97a95142410dd2f48625
         with:
@@ -321,6 +327,9 @@ jobs:
             chmod +x "target/aarch64-apple-darwin/release/$binary" "target/x86_64-apple-darwin/release/$binary"
           done
       - name: Package with an ad-hoc signature
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
         run: packaging/macos/package.sh --arch universal --skip-build
       - name: Check packaged macOS filenames
         run: |
