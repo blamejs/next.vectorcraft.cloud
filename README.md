@@ -8,8 +8,7 @@ https://next.vectorcraft.cloud/ serves a web build of the `main` branch of https
   browsers that accept `br`, and adds an `X-Build` header naming the build. The bucket layout is described at the top
   of the file.
 - `.github/workflows/publish.yml` runs every 8 hours, at 23 minutes past 00:00, 08:00 and 16:00 UTC. It builds only when the head of `main` differs from the
-  served build, or the served build has not passed its check, or when it is run by hand with `force` set. It has
-  three jobs:
+  served build, or the served build has not passed its check, or when it is run by hand with `force` set. Its jobs:
   - `compare` reads the head of `main` and the bucket's `STATE`.
   - `build` checks out VectorCraft at that commit and builds the web zip with `packaging/web/package.sh`, using the
     craft-fonts commit pinned in VectorCraft's `release.yml`. This job has no Cloudflare secrets. It uploads the zip
@@ -22,6 +21,8 @@ https://next.vectorcraft.cloud/ serves a web build of the `main` branch of https
     commit or the workflow is run by hand with `force` set. `scripts/cleanup.sh` keeps the last 3 builds and
     deletes older ones. When the run's commit is not newer on `main` than the published build, the job does not
     publish it.
+  - `rc` runs when `publish` published the commit and its check passed, and cuts a release candidate from that
+    commit (see Release candidates).
 - Run the workflow by hand from the Actions tab. With `force` set, it builds and publishes the head of `main` even
   when that commit is already current or failed its check before.
 - `scripts/current.sh web-app-next` prints `STATE`: the served build (`current=`), the build served before it
@@ -38,6 +39,69 @@ The repository needs two secrets:
 
 The Worker is deployed by hand: `npm ci`, `npx wrangler login`, then `npx wrangler deploy`. The bucket was created
 with `npx wrangler r2 bucket create web-app-next`.
+
+## Release candidates
+
+This repository also publishes VectorCraft release candidates: every file a VectorCraft release
+holds (Windows x64 and arm64 MSI and portable zip, the signed and notarized macOS universal DMG and
+CLI zip, Linux AppImage, deb, rpm, tar.gz and Flatpak for x86_64 and aarch64, Arch packages, riscv64
+deb, rpm and tar.gz, FreeBSD x86_64 and aarch64 tarballs and `.pkg` packages, the web zip,
+signatures, `SHA256SUMS.txt` and `SHA3-512SUMS.txt`), as a prerelease `v<version>-rc.<n>` of this
+repository. Candidates are for testing; there is no package repository.
+
+Each time `publish.yml` publishes a new `main` commit and the site check passes, its `rc` job cuts
+the next candidate from that commit. To cut one by hand, run this from an up-to-date `main`:
+
+```sh
+scripts/cut-rc.sh [<vectorcraft-ref> [<rc-number>]]
+```
+
+`<vectorcraft-ref>` is a branch, tag or commit of storytold/vectorcraft and defaults to `main`. The
+version is the minor version after the one in VectorCraft's `Cargo.toml` at that commit (0.25.3
+gives 0.26.0); `--version 0.27.0` sets it. The rc number defaults to one more than the highest
+candidate number for that version in this repository's `v<version>-rc.*` tags, releases including
+drafts, and `RC-SOURCE.txt` at the tip of the `release` branch.
+
+The script pushes a commit with no parent to the `release` branch: VectorCraft's tree at that
+commit, plus `.github/workflows/rc-release.yml` from the checked-out commit and `RC-SOURCE.txt`,
+which names the VectorCraft commit, the version and the craft-fonts commit pinned in VectorCraft's
+`release.yml`. VectorCraft's own workflows are removed, except the ones its Rust code reads at
+compile time (`ci.yml`, which xtask reads). The script stops before pushing when one of those could
+start a run in this repository: when its `on:` block names `release`, `rc-dry-run` or
+`workflow_run`, or has a push trigger without a `branches` filter. The push starts `rc-release.yml`, which
+calls the shared release workflow of storytold/craft-common-actions with VectorCraft's inputs. The
+workflow file is pinned to a commit; it calls its own actions at `@main`. The files appear in a
+draft release `v<version>-rc.<n>`. The shared workflow's FreeBSD jobs write a `.pkg` beside each
+FreeBSD tarball. On `release` the `freebsd-sign` job signs the FreeBSD tarballs and packages and
+adds the signatures to `SHA256SUMS.txt`. When every
+signature and checksum verifies, the `publish` job publishes the draft as a prerelease, never as
+the latest release. Flatpak OCI images are built but not pushed to any registry. The About window's
+build commit is the commit on `release`, and `RC-SOURCE.txt` in that commit names the VectorCraft
+commit.
+
+`scripts/cut-rc.sh --dry-run [<vectorcraft-ref>]` pushes the same tree to the `rc-dry-run` branch
+instead. A dry run builds every platform except macOS, signs nothing, passes no secret to any job and makes no release.
+
+### Secrets
+
+The jobs that sign run in the `release` environment, which only the `release` branch can use. A dry
+run gets none of its secrets. The environment holds:
+
+- `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `KEYCHAIN_PASSWORD`: the Developer ID
+  Application certificate (base64 `.p12`), its password, and a password for the temporary keychain.
+- `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID`: the notarization account, its app-specific
+  password and the team ID.
+- `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_SIGNING_ENDPOINT`,
+  `AZURE_SIGNING_ACCOUNT` and `AZURE_CERT_PROFILE`: Azure Trusted Signing for the Windows files.
+- `LINUX_SIGNING_KEY`: an ASCII-armored OpenPGP secret key without a passphrase. It signs the Linux
+  and FreeBSD packages, the Flatpak bundles, `SHA256SUMS.txt` and `SHA3-512SUMS.txt`, and the release
+  carries its public half as `release-signing-key.asc`. The `publish` job requires that key to be
+  `1C03D6A07B16BAE1E89B8130C54968FD852900F6` (`RELEASE_KEY_FINGERPRINT` in `rc-release.yml`) or one
+  of its subkeys.
+
+The `rc` job of `publish.yml` pushes to `release` with the repository secret `RC_PUSH_TOKEN`: a
+fine-grained personal access token for this repository with Contents and Workflows read and write.
+Without that secret the job skips the cut with a notice.
 
 ## Checks
 
