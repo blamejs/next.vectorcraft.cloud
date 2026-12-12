@@ -73,7 +73,8 @@ start a run in this repository: when its `on:` block names `release`, `rc-dry-ru
 calls the shared release workflow of storytold/craft-common-actions with VectorCraft's inputs. The
 workflow file is pinned to a commit; it calls its own actions at `@main`. The files appear in a
 draft release `v<version>-rc.<n>`. The shared workflow's FreeBSD jobs write a `.pkg` beside each
-FreeBSD tarball, and both checksum lists cover them. When every
+FreeBSD tarball. On `release` the `freebsd-sign` job signs the FreeBSD tarballs and packages and
+adds the signatures to `SHA256SUMS.txt`. When every
 signature and checksum verifies, the `publish` job publishes the draft as a prerelease, never as
 the latest release. Flatpak OCI images are built but not pushed to any registry. The About window's
 build commit is the commit on `release`, and `RC-SOURCE.txt` in that commit names the VectorCraft
@@ -94,7 +95,7 @@ run gets none of its secrets. The environment holds:
 - `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_SIGNING_ENDPOINT`,
   `AZURE_SIGNING_ACCOUNT` and `AZURE_CERT_PROFILE`: Azure Trusted Signing for the Windows files.
 - `LINUX_SIGNING_KEY`: an ASCII-armored OpenPGP secret key without a passphrase. It signs the Linux
-  packages, the Flatpak bundles, `SHA256SUMS.txt` and `SHA3-512SUMS.txt`, and the release
+  and FreeBSD packages, the Flatpak bundles, `SHA256SUMS.txt` and `SHA3-512SUMS.txt`, and the release
   carries its public half as `release-signing-key.asc`. The `publish` job requires that key to be
   `1C03D6A07B16BAE1E89B8130C54968FD852900F6` (`RELEASE_KEY_FINGERPRINT` in `rc-release.yml`) or one
   of its subkeys.

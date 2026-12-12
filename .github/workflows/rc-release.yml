@@ -188,14 +188,70 @@ jobs:
       AZURE_CERT_PROFILE: ${{ secrets.AZURE_CERT_PROFILE }}
       LINUX_SIGNING_KEY: ${{ secrets.LINUX_SIGNING_KEY }}
 
-  # Adds SHA3-512SUMS.txt to the draft, as StudioCraft's release workflow does: it hashes the files
-  # SHA256SUMS.txt lists, as published, and signs the list with LINUX_SIGNING_KEY.
-  checksums:
-    name: SHA3-512 checksums
+  # Signs the FreeBSD tarballs and packages in the draft, which the shared workflow lists in
+  # SHA256SUMS.txt without a detached signature, adds the signatures to SHA256SUMS.txt and signs
+  # the list again.
+  freebsd-sign:
+    name: Sign the FreeBSD files
     needs: [release]
     if: >-
       ${{ !failure() && !cancelled() && github.ref == 'refs/heads/release'
       && needs.release.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v${{ needs.release.outputs.version }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - name: Download the FreeBSD files and the checksum list
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --dir assets --pattern '*-freebsd-*.pkg' --pattern '*-freebsd-*.tar.gz' --pattern SHA256SUMS.txt
+      - name: Import the Linux signing key
+        id: key
+        uses: storytold/craft-common-actions/actions/import-signing-key@3b78d295663716c5f5da97a95142410dd2f48625
+        with:
+          key: ${{ secrets.LINUX_SIGNING_KEY }}
+      - name: Sign the FreeBSD files and the checksum list
+        working-directory: assets
+        env:
+          SIGNING_ENABLED: ${{ steps.key.outputs.enabled }}
+        run: |
+          set -euo pipefail
+          [ "$SIGNING_ENABLED" = true ] || { echo "::error::LINUX_SIGNING_KEY is not set in the release environment"; exit 1; }
+          for arch in x86_64 aarch64; do
+            for ext in pkg tar.gz; do
+              [ -f "vectorcraft-${TAG#v}-freebsd-$arch.$ext" ] || { echo "::error::The draft has no FreeBSD $arch .$ext"; exit 1; }
+            done
+          done
+          sha256sum --check --strict --ignore-missing SHA256SUMS.txt
+          for f in *-freebsd-*.pkg *-freebsd-*.tar.gz; do
+            gpg --batch --yes --local-user "$SIGNING_FPR" --armor --detach-sign -o "$f.asc" "$f"
+            gpgv --quiet --keyring "$SIGNING_PUBKEY" "$f.asc" "$f"
+            awk -v f="$f.asc" '$2 != f' SHA256SUMS.txt >SHA256SUMS.new
+            sha256sum -- "$f.asc" >>SHA256SUMS.new
+            mv SHA256SUMS.new SHA256SUMS.txt
+          done
+          gpg --batch --yes --local-user "$SIGNING_FPR" --armor --detach-sign -o SHA256SUMS.txt.asc SHA256SUMS.txt
+          gpgv --quiet --keyring "$SIGNING_PUBKEY" SHA256SUMS.txt.asc SHA256SUMS.txt
+          gh release upload "$TAG" --clobber -- *-freebsd-*.asc SHA256SUMS.txt SHA256SUMS.txt.asc
+
+  # Adds SHA3-512SUMS.txt to the draft, as StudioCraft's release workflow does: it hashes the files
+  # SHA256SUMS.txt lists, as published, and signs the list with LINUX_SIGNING_KEY.
+  checksums:
+    name: SHA3-512 checksums
+    needs: [release, freebsd-sign]
+    if: >-
+      ${{ !failure() && !cancelled() && github.ref == 'refs/heads/release'
+      && needs.release.result == 'success' && needs.freebsd-sign.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release
