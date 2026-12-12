@@ -5,7 +5,7 @@
   "description": "Serves the VectorCraft web build of main from R2 through a Cloudflare Worker",
   "scripts": {
     "deploy": "wrangler deploy",
-    "test": "node --test test/"
+    "test": "node --test"
   },
   "devDependencies": {
     "wrangler": "4.166.0"
