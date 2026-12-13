@@ -24,7 +24,10 @@
 # workflows are removed (its release.yml also runs on pushes to `release`), except the ones its
 # Rust code reads at compile time (xtask reads ci.yml). The script stops when one of those could
 # start a run here: when its `on:` block names release, rc-dry-run or workflow_run, or has a push
-# trigger without a branches filter. The working tree and the index are not changed.
+# trigger without a branches filter. VectorCraft's packaging/web/package.sh moves to
+# packaging/web/package-vectorcraft.sh, and scripts/rc-web-package.sh from HEAD takes its place: it
+# adds swap on a GitHub-hosted runner and then runs VectorCraft's script. The working tree and the
+# index are not changed.
 set -euo pipefail
 
 upstream=storytold/vectorcraft
@@ -37,7 +40,7 @@ while [[ $# -gt 0 ]]; do
     --version)
       [[ $# -ge 2 ]] || { echo "--version needs a value" >&2; exit 2; }
       base_version=$2; shift 2 ;;
-    -h | --help) sed -n '2,27p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,30p' "$0"; exit 0 ;;
     -*) echo "unknown option $1" >&2; exit 2 ;;
     *) break ;;
   esac
@@ -55,6 +58,8 @@ case $(git remote get-url origin) in
 esac
 workflow=.github/workflows/rc-release.yml
 git cat-file -e "HEAD:$workflow" 2>/dev/null || { echo "HEAD has no $workflow" >&2; exit 1; }
+web_wrapper=scripts/rc-web-package.sh
+git cat-file -e "HEAD:$web_wrapper" 2>/dev/null || { echo "HEAD has no $web_wrapper" >&2; exit 1; }
 
 # The VectorCraft commit.
 sha=$(gh api "repos/$upstream/commits/$ref" --jq .sha)
@@ -139,6 +144,17 @@ git rm --cached -r -q -f --ignore-unmatch -- .github/workflows
 for path in "${kept[@]}"; do
   git update-index --add --cacheinfo "100644,$(git rev-parse "$sha:$path"),$path"
 done
+# The web build: this repository's wrapper as packaging/web/package.sh, VectorCraft's script beside it.
+web=packaging/web/package.sh
+web_moved=packaging/web/package-vectorcraft.sh
+web_entry=$(git ls-tree "$sha" -- "$web")
+[[ -n $web_entry ]] || { echo "VectorCraft has no $web at $sha" >&2; exit 1; }
+if git cat-file -e "$sha:$web_moved" 2>/dev/null; then
+  echo "VectorCraft already has $web_moved at $sha" >&2
+  exit 1
+fi
+git update-index --add --cacheinfo "${web_entry%% *},$(git rev-parse "$sha:$web"),$web_moved"
+git update-index --add --cacheinfo "100755,$(git rev-parse "HEAD:$web_wrapper"),$web"
 workflow_blob=$(git rev-parse "HEAD:$workflow")
 source_blob=$(printf 'vectorcraft=%s\nversion=%s\ncraft-fonts-ref=%s\n' "$sha" "$version" "$fonts" | git hash-object -w --stdin)
 git update-index --add --cacheinfo "100644,$workflow_blob,$workflow"
