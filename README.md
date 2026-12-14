@@ -47,7 +47,7 @@ holds (Windows x64 and arm64 MSI and portable zip, the signed and notarized macO
 CLI zip, Linux AppImage, deb, rpm, tar.gz and Flatpak for x86_64 and aarch64, Arch packages, riscv64
 deb, rpm and tar.gz, FreeBSD x86_64 and aarch64 tarballs and `.pkg` packages, the web zip,
 signatures, `SHA256SUMS.txt` and `SHA3-512SUMS.txt`), as the release `v<version>-rc.<n>` of this
-repository, titled "VectorCraft <version> release candidate". Each new candidate becomes the latest
+repository, titled `VectorCraft <version> release candidate`. Each new candidate becomes the latest
 release, so the home page lists it under Releases. A candidate published after a newer one (a
 rerun of an older run) is not marked latest; it is listed on the Releases page. Candidates are for
 testing; there is no package repository.
