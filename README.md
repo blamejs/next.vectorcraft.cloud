@@ -46,8 +46,11 @@ This repository also publishes VectorCraft release candidates: every file a Vect
 holds (Windows x64 and arm64 MSI and portable zip, the signed and notarized macOS universal DMG and
 CLI zip, Linux AppImage, deb, rpm, tar.gz and Flatpak for x86_64 and aarch64, Arch packages, riscv64
 deb, rpm and tar.gz, FreeBSD x86_64 and aarch64 tarballs and `.pkg` packages, the web zip,
-signatures, `SHA256SUMS.txt` and `SHA3-512SUMS.txt`), as a prerelease `v<version>-rc.<n>` of this
-repository. Candidates are for testing; there is no package repository.
+signatures, `SHA256SUMS.txt` and `SHA3-512SUMS.txt`), as the release `v<version>-rc.<n>` of this
+repository, titled "VectorCraft <version> release candidate". Each new candidate becomes the latest
+release, so the home page lists it under Releases. A candidate published after a newer one (a
+rerun of an older run) is not marked latest; it is listed on the Releases page. Candidates are for
+testing; there is no package repository.
 
 Each time `publish.yml` publishes a new `main` commit and the site check passes, its `rc` job cuts
 the next candidate from that commit. To cut one by hand, run this from an up-to-date `main`:
@@ -74,10 +77,10 @@ workflow file is pinned to a commit; it calls its own actions at `@main`. The fi
 draft release `v<version>-rc.<n>`. The shared workflow's FreeBSD jobs write a `.pkg` beside each
 FreeBSD tarball. On `release` the `freebsd-sign` job signs the FreeBSD tarballs and packages and
 adds the signatures to `SHA256SUMS.txt`. When every
-signature and checksum verifies, the `publish` job publishes the draft as a prerelease, never as
-the latest release. Flatpak OCI images are built but not pushed to any registry. The About window's
-build commit is the commit on `release`, and `RC-SOURCE.txt` in that commit names the VectorCraft
-commit.
+signature and checksum verifies, the `publish` job publishes the draft as the latest release, not
+a prerelease, unless a newer candidate is already the latest release. Flatpak OCI images are built
+but not pushed to any registry. The About window's build commit is the commit on `release`, and
+`RC-SOURCE.txt` in that commit names the VectorCraft commit.
 
 `scripts/cut-rc.sh --dry-run [<vectorcraft-ref>]` pushes the same tree to the `rc-dry-run` branch
 instead. A dry run builds every platform except macOS, signs nothing, passes no secret to any job and makes no release.

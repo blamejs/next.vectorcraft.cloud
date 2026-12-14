@@ -2,7 +2,7 @@ name: Release candidate
 
 # Builds every VectorCraft release file from the commit named in RC-SOURCE.txt through the suite's
 # shared release workflow, with the inputs of VectorCraft's own release.yml, and publishes the
-# result as a prerelease v<version> of this repository. scripts/cut-rc.sh writes the tree this runs
+# result as the latest release v<version> of this repository, titled as a release candidate. scripts/cut-rc.sh writes the tree this runs
 # on (VectorCraft's tree, the workflows its Rust code reads at compile time, this file and
 # RC-SOURCE.txt) and pushes it, which starts this workflow.
 #
@@ -319,8 +319,9 @@ jobs:
           if [ -f SHA3-512SUMS.txt.asc ]; then files+=(SHA3-512SUMS.txt.asc); fi
           gh release upload "$TAG" --clobber -- "${files[@]}"
 
-  # Publishes the draft as a prerelease, never as the latest release, once every signature and
-  # checksum verifies with the public key in release-signing-key.asc. When a check fails, the
+  # Publishes the draft as a full release, not a prerelease, and marks it the latest release unless a
+  # newer candidate already is, so that the repository's home page lists it under Releases, once every signature and checksum verifies with the public key in
+  # release-signing-key.asc. The title names it a release candidate. When a check fails, the
   # release stays a draft. The job checks out no code and holds no private key.
   publish:
     name: Publish the release candidate
@@ -413,7 +414,7 @@ jobs:
             # shellcheck disable=SC2086 # one argument per member name
             ar p "$f" $members | gpgv --quiet --keyring "$pubkey" <(ar p "$f" _gpgorigin) - || fail "$f: _gpgorigin does not verify"
           done
-      - name: Publish the prerelease
+      - name: Publish the release candidate as the latest release
         run: |
           set -euo pipefail
           notes="$RUNNER_TEMP/notes.md"
@@ -422,5 +423,19 @@ jobs:
             echo
             echo "Verify a download with release-signing-key.asc (fingerprint \`$RELEASE_KEY_FINGERPRINT\`) and SHA256SUMS.txt.asc or SHA3-512SUMS.txt.asc."
           } >"$notes"
-          gh release edit "$TAG" --notes-file "$notes" --draft=false --prerelease --latest=false
-          echo "Published $TAG as a prerelease." >>"$GITHUB_STEP_SUMMARY"
+          # A rerun of an older candidate leaves a newer latest release in place. The request returns
+          # HTTP 404 when the repository has no latest release yet; any other failure stops the step.
+          err="$RUNNER_TEMP/latest.err"
+          if ! current="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name 2>"$err")"; then
+            grep -q 'HTTP 404' "$err" || { cat "$err" >&2; echo "::error::Could not read the latest release."; exit 1; }
+            current=
+          fi
+          latest=true
+          if [ -n "$current" ] && [ "$current" != "$TAG" ] \
+            && [ "$(printf '%s\n%s\n' "$current" "$TAG" | sort -V | tail -n 1)" = "$current" ]; then
+            latest=false
+            echo "::warning::$current is newer than $TAG and stays the latest release."
+          fi
+          gh release edit "$TAG" --title "VectorCraft $VERSION release candidate" --notes-file "$notes" \
+            --draft=false --prerelease=false --latest="$latest"
+          echo "Published $TAG (latest: $latest)." >>"$GITHUB_STEP_SUMMARY"
