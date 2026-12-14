@@ -101,7 +101,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: storytold/craft-common-actions
-          ref: 3b78d295663716c5f5da97a95142410dd2f48625
+          ref: 869aaf1c22323eb78c4a1eeec68b0bcc9d4b64da
           path: craft-common-actions
           sparse-checkout: actions/refresh-contributors
           persist-credentials: false
@@ -137,9 +137,10 @@ jobs:
     permissions:
       contents: write
       packages: write
-    # Pinned to craft-common-actions main of 2026-12-11. The pin covers the workflow file only: it
-    # calls its own composite actions at @main.
-    uses: storytold/craft-common-actions/.github/workflows/release.yml@3b78d295663716c5f5da97a95142410dd2f48625
+    # Pinned to craft-common-actions main of 2026-12-13, which runs the web build's wasm-opt in a
+    # web-optimize job with swap. The pin covers the workflow file and the actions it calls with
+    # `$/`; it calls its other composite actions at @main.
+    uses: storytold/craft-common-actions/.github/workflows/release.yml@869aaf1c22323eb78c4a1eeec68b0bcc9d4b64da
     with:
       dry-run: true
       stage-flatpak-oci: true
@@ -162,7 +163,7 @@ jobs:
     permissions:
       contents: write
       packages: write
-    uses: storytold/craft-common-actions/.github/workflows/release.yml@3b78d295663716c5f5da97a95142410dd2f48625
+    uses: storytold/craft-common-actions/.github/workflows/release.yml@869aaf1c22323eb78c4a1eeec68b0bcc9d4b64da
     with:
       dry-run: false
       stage-flatpak-oci: true
@@ -218,7 +219,7 @@ jobs:
           gh release download "$TAG" --dir assets --pattern '*-freebsd-*.pkg' --pattern '*-freebsd-*.tar.gz' --pattern SHA256SUMS.txt
       - name: Import the Linux signing key
         id: key
-        uses: storytold/craft-common-actions/actions/import-signing-key@3b78d295663716c5f5da97a95142410dd2f48625
+        uses: storytold/craft-common-actions/actions/import-signing-key@869aaf1c22323eb78c4a1eeec68b0bcc9d4b64da
         with:
           key: ${{ secrets.LINUX_SIGNING_KEY }}
       - name: Sign the FreeBSD files and the checksum list
@@ -301,7 +302,7 @@ jobs:
           fi
       - name: Import the Linux signing key
         id: key
-        uses: storytold/craft-common-actions/actions/import-signing-key@3b78d295663716c5f5da97a95142410dd2f48625
+        uses: storytold/craft-common-actions/actions/import-signing-key@869aaf1c22323eb78c4a1eeec68b0bcc9d4b64da
         with:
           key: ${{ secrets.LINUX_SIGNING_KEY }}
       - name: Sign SHA3-512SUMS.txt
