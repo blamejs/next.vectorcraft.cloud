@@ -1,0 +1,441 @@
+name: Release candidate
+
+# Builds every VectorCraft release file from the commit named in RC-SOURCE.txt through the suite's
+# shared release workflow, with the inputs of VectorCraft's own release.yml, and publishes the
+# result as the latest release v<version> of this repository, titled as a release candidate. scripts/cut-rc.sh writes the tree this runs
+# on (VectorCraft's tree, the workflows its Rust code reads at compile time, this file and
+# RC-SOURCE.txt) and pushes it, which starts this workflow.
+#
+# - A push to `release` builds, signs and publishes the candidate. Only the jobs that run for that
+#   push get the signing secrets of the `release` environment.
+# - A push to `rc-dry-run` (scripts/cut-rc.sh --dry-run) is a dry run: everything except macOS is
+#   built, nothing is signed, no secret is passed and no release is made.
+on:
+  push:
+    branches: [release, rc-dry-run]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rc-${{ github.ref }}
+  cancel-in-progress: false
+  queue: max
+
+env:
+  # The fingerprint of the key the `release` environment signs with (LINUX_SIGNING_KEY holds this
+  # key or one of its subkeys). The shared workflow exports its public half as release-signing-key.asc.
+  RELEASE_KEY_FINGERPRINT: 1C03D6A07B16BAE1E89B8130C54968FD852900F6
+
+jobs:
+  # Reads RC-SOURCE.txt: the storytold/vectorcraft commit, the version and the craft-fonts commit
+  # that VectorCraft's release.yml pins at that commit.
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      vectorcraft: ${{ steps.read.outputs.vectorcraft }}
+      version: ${{ steps.read.outputs.version }}
+      craft-fonts-ref: ${{ steps.read.outputs.craft-fonts-ref }}
+      dry-run: ${{ steps.read.outputs.dry-run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: RC-SOURCE.txt
+          sparse-checkout-cone-mode: false
+      - name: Read RC-SOURCE.txt
+        id: read
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          [ -f RC-SOURCE.txt ] || { echo "::error::$REF has no RC-SOURCE.txt; push it with scripts/cut-rc.sh."; exit 1; }
+          if [ "$REF" = refs/heads/release ]; then dry_run=false; else dry_run=true; fi
+          value() { sed -n "s/^$1=//p" RC-SOURCE.txt; }
+          vectorcraft="$(value vectorcraft)"
+          version="$(value version)"
+          fonts="$(value craft-fonts-ref)"
+          [[ $vectorcraft =~ ^[0-9a-f]{40}$ ]] || { echo "::error::RC-SOURCE.txt: vectorcraft=$vectorcraft is not a commit"; exit 1; }
+          [[ $fonts =~ ^[0-9a-f]{40}$ ]] || { echo "::error::RC-SOURCE.txt: craft-fonts-ref=$fonts is not a commit"; exit 1; }
+          [[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.[1-9][0-9]*$ ]] \
+            || { echo "::error::RC-SOURCE.txt: version=$version is not a version like 0.26.0-rc.1"; exit 1; }
+          {
+            echo "dry-run=$dry_run"
+            echo "vectorcraft=$vectorcraft"
+            echo "version=$version"
+            echo "craft-fonts-ref=$fonts"
+          } >>"$GITHUB_OUTPUT"
+          {
+            echo "### VectorCraft $version release candidate"
+            echo
+            echo "Source: https://github.com/storytold/vectorcraft/commit/$vectorcraft"
+            echo "Dry run: $dry_run"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+  # Writes contributors/contributors.json for the VectorCraft commit. The shared
+  # refresh-contributors.yml reads the calling repository's history, and this repository's release
+  # commit has none, so this job runs the same generator on a checkout of storytold/vectorcraft.
+  credits:
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      artifact-name: contributor-snapshot-${{ github.run_id }}-${{ github.run_attempt }}
+    env:
+      SOURCE: ${{ needs.source.outputs.vectorcraft }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - name: Check out VectorCraft
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/vectorcraft
+          ref: ${{ needs.source.outputs.vectorcraft }}
+          path: vectorcraft
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out the contributor generator
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/craft-common-actions
+          ref: 869aaf1c22323eb78c4a1eeec68b0bcc9d4b64da
+          path: craft-common-actions
+          sparse-checkout: actions/refresh-contributors
+          persist-credentials: false
+      - name: Refresh contributor credits for the VectorCraft commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 craft-common-actions/actions/refresh-contributors/refresh_contributors.py \
+            --repo storytold/vectorcraft --directory vectorcraft
+          python3 - <<'PY'
+          import json, os, sys
+          credits = json.load(open("vectorcraft/contributors/contributors.json"))
+          if credits.get("head") != os.environ["SOURCE"]:
+              sys.exit(f"contributor snapshot is for {credits.get('head')}, not {os.environ['SOURCE']}")
+          if credits.get("repo") != "storytold/vectorcraft":
+              sys.exit(f"contributor snapshot is for {credits.get('repo')}, not storytold/vectorcraft")
+          if not credits.get("contributors"):
+              sys.exit("contributor snapshot is empty")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: contributor-snapshot-${{ github.run_id }}-${{ github.run_attempt }}
+          path: vectorcraft/contributors/contributors.json
+          if-no-files-found: error
+          retention-days: 7
+
+  # The called workflow declares write permissions for contents and packages, and a dry run
+  # receives no secrets and creates no draft.
+  dry-run:
+    needs: [source, credits]
+    if: needs.source.outputs.dry-run == 'true'
+    permissions:
+      contents: write
+      packages: write
+    # Pinned to craft-common-actions main of 2026-12-13, which runs the web build's wasm-opt in a
+    # web-optimize job with swap. The pin covers the workflow file and the actions it calls with
+    # `$/`; it calls its other composite actions at @main.
+    uses: storytold/craft-common-actions/.github/workflows/release.yml@869aaf1c22323eb78c4a1eeec68b0bcc9d4b64da
+    with:
+      dry-run: true
+      stage-flatpak-oci: true
+      app-name: vectorcraft
+      app-title: VectorCraft
+      macos-runner: macos-15
+      macos-split-build: true
+      craft-fonts-ref: ${{ needs.source.outputs.craft-fonts-ref }}
+      web-craft-fonts: true
+      version: ${{ needs.source.outputs.version }}
+      contributors-artifact: ${{ needs.credits.outputs.artifact-name }}
+
+  # The signed build on `release`. The shared workflow binds the `release` environment, whose
+  # secrets only refs/heads/release may read, in each job that signs, and creates the draft release.
+  # stage-flatpak-oci keeps the Flatpak OCI images off every registry; the .flatpak files are in
+  # the release.
+  release:
+    needs: [source, credits]
+    if: needs.source.outputs.dry-run == 'false' && github.ref == 'refs/heads/release'
+    permissions:
+      contents: write
+      packages: write
+    uses: storytold/craft-common-actions/.github/workflows/release.yml@869aaf1c22323eb78c4a1eeec68b0bcc9d4b64da
+    with:
+      dry-run: false
+      stage-flatpak-oci: true
+      app-name: vectorcraft
+      app-title: VectorCraft
+      macos-runner: macos-15
+      macos-split-build: true
+      craft-fonts-ref: ${{ needs.source.outputs.craft-fonts-ref }}
+      web-craft-fonts: true
+      version: ${{ needs.source.outputs.version }}
+      contributors-artifact: ${{ needs.credits.outputs.artifact-name }}
+    secrets:
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+      AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+      AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+      AZURE_CERT_PROFILE: ${{ secrets.AZURE_CERT_PROFILE }}
+      LINUX_SIGNING_KEY: ${{ secrets.LINUX_SIGNING_KEY }}
+
+  # Signs the FreeBSD tarballs and packages in the draft, which the shared workflow lists in
+  # SHA256SUMS.txt without a detached signature, adds the signatures to SHA256SUMS.txt and signs
+  # the list again.
+  freebsd-sign:
+    name: Sign the FreeBSD files
+    needs: [release]
+    if: >-
+      ${{ !failure() && !cancelled() && github.ref == 'refs/heads/release'
+      && needs.release.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v${{ needs.release.outputs.version }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - name: Download the FreeBSD files and the checksum list
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --dir assets --pattern '*-freebsd-*.pkg' --pattern '*-freebsd-*.tar.gz' --pattern SHA256SUMS.txt
+      - name: Import the Linux signing key
+        id: key
+        uses: storytold/craft-common-actions/actions/import-signing-key@869aaf1c22323eb78c4a1eeec68b0bcc9d4b64da
+        with:
+          key: ${{ secrets.LINUX_SIGNING_KEY }}
+      - name: Sign the FreeBSD files and the checksum list
+        working-directory: assets
+        env:
+          SIGNING_ENABLED: ${{ steps.key.outputs.enabled }}
+        run: |
+          set -euo pipefail
+          [ "$SIGNING_ENABLED" = true ] || { echo "::error::LINUX_SIGNING_KEY is not set in the release environment"; exit 1; }
+          for arch in x86_64 aarch64; do
+            for ext in pkg tar.gz; do
+              [ -f "vectorcraft-${TAG#v}-freebsd-$arch.$ext" ] || { echo "::error::The draft has no FreeBSD $arch .$ext"; exit 1; }
+            done
+          done
+          sha256sum --check --strict --ignore-missing SHA256SUMS.txt
+          for f in *-freebsd-*.pkg *-freebsd-*.tar.gz; do
+            gpg --batch --yes --local-user "$SIGNING_FPR" --armor --detach-sign -o "$f.asc" "$f"
+            gpgv --quiet --keyring "$SIGNING_PUBKEY" "$f.asc" "$f"
+            awk -v f="$f.asc" '$2 != f' SHA256SUMS.txt >SHA256SUMS.new
+            sha256sum -- "$f.asc" >>SHA256SUMS.new
+            mv SHA256SUMS.new SHA256SUMS.txt
+          done
+          gpg --batch --yes --local-user "$SIGNING_FPR" --armor --detach-sign -o SHA256SUMS.txt.asc SHA256SUMS.txt
+          gpgv --quiet --keyring "$SIGNING_PUBKEY" SHA256SUMS.txt.asc SHA256SUMS.txt
+          gh release upload "$TAG" --clobber -- *-freebsd-*.asc SHA256SUMS.txt SHA256SUMS.txt.asc
+
+  # Adds SHA3-512SUMS.txt to the draft, as StudioCraft's release workflow does: it hashes the files
+  # SHA256SUMS.txt lists, as published, and signs the list with LINUX_SIGNING_KEY.
+  checksums:
+    name: SHA3-512 checksums
+    needs: [release, freebsd-sign]
+    if: >-
+      ${{ !failure() && !cancelled() && github.ref == 'refs/heads/release'
+      && needs.release.result == 'success' && needs.freebsd-sign.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+    outputs:
+      fingerprint: ${{ steps.key.outputs.fingerprint }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v${{ needs.release.outputs.version }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - name: Check openssl's SHA3-512 against the FIPS 202 test vector
+        run: |
+          set -euo pipefail
+          expected=b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0
+          actual="$(printf abc | openssl dgst -sha3-512 -r | cut -d' ' -f1)"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::openssl SHA3-512 of \"abc\" is $actual, expected $expected"
+            exit 1
+          fi
+      - name: Download the draft release's files
+        run: gh release download "$TAG" --dir assets
+      - name: Write SHA3-512SUMS.txt
+        working-directory: assets
+        run: |
+          set -euo pipefail
+          sha256sum --check --strict SHA256SUMS.txt
+          for f in *; do
+            case "$f" in SHA256SUMS.txt | SHA256SUMS.txt.asc | SHA3-512SUMS.txt | SHA3-512SUMS.txt.asc) continue ;; esac
+            if ! awk -v f="$f" '$2 == f { found = 1 } END { exit !found }' SHA256SUMS.txt; then
+              echo "::error::$f is in the release but not in SHA256SUMS.txt"
+              exit 1
+            fi
+          done
+          awk '{ print $2 }' SHA256SUMS.txt | while read -r f; do
+            printf '%s  %s\n' "$(openssl dgst -sha3-512 -r -- "$f" | cut -d' ' -f1)" "$f"
+          done >SHA3-512SUMS.txt
+          if [ "$(wc -l <SHA3-512SUMS.txt)" != "$(wc -l <SHA256SUMS.txt)" ]; then
+            echo "::error::SHA3-512SUMS.txt and SHA256SUMS.txt list different numbers of files"
+            exit 1
+          fi
+      - name: Import the Linux signing key
+        id: key
+        uses: storytold/craft-common-actions/actions/import-signing-key@869aaf1c22323eb78c4a1eeec68b0bcc9d4b64da
+        with:
+          key: ${{ secrets.LINUX_SIGNING_KEY }}
+      - name: Sign SHA3-512SUMS.txt
+        if: steps.key.outputs.enabled == 'true'
+        working-directory: assets
+        run: |
+          gpg --batch --yes --local-user "$SIGNING_FPR" --armor --detach-sign -o SHA3-512SUMS.txt.asc SHA3-512SUMS.txt
+          gpgv --quiet --keyring "$SIGNING_PUBKEY" SHA3-512SUMS.txt.asc SHA3-512SUMS.txt
+      - name: Attach SHA3-512SUMS.txt to the draft release
+        working-directory: assets
+        run: |
+          set -euo pipefail
+          files=(SHA3-512SUMS.txt)
+          if [ -f SHA3-512SUMS.txt.asc ]; then files+=(SHA3-512SUMS.txt.asc); fi
+          gh release upload "$TAG" --clobber -- "${files[@]}"
+
+  # Publishes the draft as a full release, not a prerelease, and marks it the latest release unless a
+  # newer candidate already is, so that the repository's home page lists it under Releases, once every signature and checksum verifies with the public key in
+  # release-signing-key.asc. The title names it a release candidate. When a check fails, the
+  # release stays a draft. The job checks out no code and holds no private key.
+  publish:
+    name: Publish the release candidate
+    needs: [source, release, checksums]
+    if: >-
+      ${{ !failure() && !cancelled() && github.ref == 'refs/heads/release'
+      && needs.source.result == 'success' && needs.release.result == 'success'
+      && needs.checksums.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.release.outputs.version }}
+      TAG: v${{ needs.release.outputs.version }}
+      SOURCE: ${{ needs.source.outputs.vectorcraft }}
+      SIGNING_FPR: ${{ needs.checksums.outputs.fingerprint }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - name: Install the checking tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm
+      - name: Download the draft release
+        run: |
+          set -euo pipefail
+          read -r draft target < <(gh release view "$TAG" --json isDraft,targetCommitish --jq '"\(.isDraft) \(.targetCommitish)"')
+          [ "$draft" = true ] || { echo "::error::$TAG is not a draft release."; exit 1; }
+          [ "$target" = "$GITHUB_SHA" ] || { echo "::error::The draft $TAG targets $target, not $GITHUB_SHA, which this run built."; exit 1; }
+          # A tag that already exists keeps its commit when the draft is published.
+          refs="$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq '.[].ref')"
+          if grep -qx "refs/tags/$TAG" <<<"$refs"; then
+            tagged="$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha)"
+            [ "$tagged" = "$GITHUB_SHA" ] || { echo "::error::The tag $TAG points at $tagged, not $GITHUB_SHA, which this run built."; exit 1; }
+          fi
+          gh release download "$TAG" --dir "$RUNNER_TEMP/assets"
+      - name: Check the signatures and checksums
+        working-directory: ${{ runner.temp }}/assets
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          [ -n "$SIGNING_FPR" ] || fail "LINUX_SIGNING_KEY is not set in the release environment, so $TAG stays a draft."
+          fprs="$(gpg --batch --with-colons --show-keys release-signing-key.asc | awk -F: '$1 == "fpr" { print $10 }')"
+          grep -x "$SIGNING_FPR" <<<"$fprs" >/dev/null || fail "release-signing-key.asc does not hold the signing key $SIGNING_FPR"
+          grep -x "$RELEASE_KEY_FINGERPRINT" <<<"$fprs" >/dev/null || fail "release-signing-key.asc is not the key $RELEASE_KEY_FINGERPRINT"
+          keyhome="$(mktemp -d)"
+          chmod 700 "$keyhome"
+          gpg --homedir "$keyhome" --batch --quiet --import release-signing-key.asc
+          pubkey="$keyhome/release-signing-key.gpg"
+          gpg --homedir "$keyhome" --batch --export "$RELEASE_KEY_FINGERPRINT" >"$pubkey"
+          gpg --homedir "$keyhome" --batch --armor --export "$RELEASE_KEY_FINGERPRINT" >"$keyhome/release-signing-key.asc"
+          [ -s "$pubkey" ] || fail "release-signing-key.asc holds no public key $RELEASE_KEY_FINGERPRINT"
+          for sig in *.asc *.pkg.tar.zst.sig; do
+            [ "$sig" = release-signing-key.asc ] && continue
+            target="${sig%.asc}"
+            target="${target%.sig}"
+            gpgv --quiet --keyring "$pubkey" "$sig" "$target" || fail "$sig does not verify"
+          done
+          sha256sum --check --strict SHA256SUMS.txt || fail "SHA256SUMS.txt does not match the files"
+          while read -r hash name; do
+            [ "$(openssl dgst -sha3-512 -r -- "$name" | cut -d' ' -f1)" = "$hash" ] || fail "$name does not match SHA3-512SUMS.txt"
+          done <SHA3-512SUMS.txt
+          for f in *; do
+            case "$f" in SHA256SUMS.txt | SHA256SUMS.txt.asc | SHA3-512SUMS.txt | SHA3-512SUMS.txt.asc) continue ;; esac
+            for sums in SHA256SUMS.txt SHA3-512SUMS.txt; do
+              awk -v f="$f" '$2 == f { found = 1 } END { exit !found }' "$sums" || fail "$f is not in $sums"
+            done
+          done
+          rpmdb="$(mktemp -d)"
+          rpm --dbpath "$rpmdb" --initdb
+          rpmkeys --dbpath "$rpmdb" --import "$keyhome/release-signing-key.asc"
+          for f in *.rpm; do
+            out="$(rpmkeys --dbpath "$rpmdb" --checksig -- "$f")"
+            echo "$out"
+            grep -q 'signatures OK' <<<"$out" || fail "$f is not signed with the release key"
+          done
+          for f in *.deb; do
+            ar t "$f" | grep -x _gpgorigin >/dev/null || fail "$f has no _gpgorigin signature"
+            members="$(ar t "$f" | grep -v '^_gpg')"
+            # shellcheck disable=SC2086 # one argument per member name
+            ar p "$f" $members | gpgv --quiet --keyring "$pubkey" <(ar p "$f" _gpgorigin) - || fail "$f: _gpgorigin does not verify"
+          done
+      - name: Publish the release candidate as the latest release
+        run: |
+          set -euo pipefail
+          notes="$RUNNER_TEMP/notes.md"
+          {
+            echo "VectorCraft $VERSION release candidate, built from https://github.com/storytold/vectorcraft/commit/$SOURCE."
+            echo
+            echo "Verify a download with release-signing-key.asc (fingerprint \`$RELEASE_KEY_FINGERPRINT\`) and SHA256SUMS.txt.asc or SHA3-512SUMS.txt.asc."
+          } >"$notes"
+          # A rerun of an older candidate leaves a newer latest release in place. The request returns
+          # HTTP 404 when the repository has no latest release yet; any other failure stops the step.
+          err="$RUNNER_TEMP/latest.err"
+          if ! current="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name 2>"$err")"; then
+            grep -q 'HTTP 404' "$err" || { cat "$err" >&2; echo "::error::Could not read the latest release."; exit 1; }
+            current=
+          fi
+          latest=true
+          if [ -n "$current" ] && [ "$current" != "$TAG" ] \
+            && [ "$(printf '%s\n%s\n' "$current" "$TAG" | sort -V | tail -n 1)" = "$current" ]; then
+            latest=false
+            echo "::warning::$current is newer than $TAG and stays the latest release."
+          fi
+          gh release edit "$TAG" --title "VectorCraft $VERSION release candidate" --notes-file "$notes" \
+            --draft=false --prerelease=false --latest="$latest"
+          echo "Published $TAG (latest: $latest)." >>"$GITHUB_STEP_SUMMARY"
