@@ -60,8 +60,13 @@ scripts/cut-rc.sh [<vectorcraft-ref> [<rc-number>]]
 ```
 
 `<vectorcraft-ref>` is a branch, tag or commit of storytold/vectorcraft and defaults to `main`. The
-version is the minor version after the one in VectorCraft's `Cargo.toml` at that commit (0.25.3
-gives 0.26.0); `--version 0.27.0` sets it. The rc number defaults to one more than the highest
+version is the minor version after the newest of three versions: the one in VectorCraft's
+`Cargo.toml` at that commit, the one in `Cargo.toml` on VectorCraft's `release` branch, and
+VectorCraft's newest `vX.Y.Z` release, drafts included (0.26.0 gives 0.27.0). Release candidate and
+nightly releases do not count, and draft releases are listed only when the gh token has push access
+to storytold/vectorcraft. The script prints each of the three and the one it used. When one of them
+cannot be read, the script says so and uses the others; it stops when none can be read.
+`--version 0.27.0` sets the version. The rc number defaults to one more than the highest
 candidate number for that version in this repository's `v<version>-rc.*` tags, releases including
 drafts, and `RC-SOURCE.txt` at the tip of the `release` branch.
 
