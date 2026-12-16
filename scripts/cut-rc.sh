@@ -16,6 +16,9 @@
 #   --dry-run          push to `rc-dry-run` instead: every platform except macOS is built, nothing
 #                      is signed and no release is made
 #
+# Without --dry-run, the script stops when the VectorCraft commit is older than the one the latest
+# release of this repository was built from and the new tag would sort above that release's tag.
+#
 # Run it from a clone of this repository, with the branch checked out whose
 # .github/workflows/rc-release.yml should build the candidate (normally main, up to date). It
 # needs git and an authenticated gh, and pushes with your own git credentials: a workflow's
@@ -41,7 +44,7 @@ while [[ $# -gt 0 ]]; do
     --version)
       [[ $# -ge 2 ]] || { echo "--version needs a value" >&2; exit 2; }
       base_version=$2; shift 2 ;;
-    -h | --help) sed -n '2,30p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,33p' "$0"; exit 0 ;;
     -*) echo "unknown option $1" >&2; exit 2 ;;
     *) break ;;
   esac
@@ -124,6 +127,30 @@ version="$base_version-rc.$rc"
 if [[ $dry_run == false ]] && gh release view "v$version" --repo "$repo" --json isDraft --jq .isDraft 2>/dev/null | grep -qx false; then
   echo "v$version is already published in $repo; choose another rc number" >&2
   exit 1
+fi
+# A candidate for an older VectorCraft commit (a rerun of an older cut) must not become the latest
+# release in place of a candidate built from a newer commit.
+if [[ $dry_run == false ]]; then
+  latest_err=$(mktemp)
+  latest_ok=true
+  latest_tag=$(gh api "repos/$repo/releases/latest" --jq .tag_name 2>"$latest_err") || latest_ok=false
+  latest_log=$(<"$latest_err")
+  rm -f "$latest_err"
+  if [[ $latest_ok == false ]]; then
+    grep -qE '\(HTTP 404\)$' <<<"$latest_log" || {
+      printf 'could not read the latest release of %s\n%s\n' "$repo" "$latest_log" >&2; exit 1
+    }
+  elif rc_tag_above "v$version" "$latest_tag"; then
+    latest_source=$(gh api "repos/$repo/contents/RC-SOURCE.txt?ref=$latest_tag" \
+      -H 'Accept: application/vnd.github.raw+json' | sed -n 's/^vectorcraft=//p') || {
+      echo "could not read RC-SOURCE.txt at $latest_tag in $repo" >&2; exit 1
+    }
+    [[ $latest_source =~ ^[0-9a-f]{40}$ ]] || { echo "RC-SOURCE.txt at $latest_tag names no VectorCraft commit" >&2; exit 1; }
+    status=$(gh api "repos/$upstream/compare/$latest_source...$sha" --jq .status) || {
+      echo "could not compare VectorCraft $sha with $latest_source" >&2; exit 1
+    }
+    rc_check_older_source "v$version" "$latest_tag" "$latest_source" "$status" || exit 1
+  fi
 fi
 
 # The VectorCraft workflows that its Rust code reads with include_str! or include_bytes!.

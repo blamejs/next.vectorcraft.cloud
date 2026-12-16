@@ -19,6 +19,33 @@ function rcVersion(explicit, commit, releaseBranch, tags) {
 }
 const rcDefault = (commit, releaseBranch, tags) => rcVersion("", commit, releaseBranch, tags);
 
+// Runs rc_check_older_source from scripts/rc-version.sh with the new tag, the latest release's tag,
+// the commit the latest release was built from and the compare status.
+function olderSource(tag, latest, latestSource, status) {
+  const call = ["rc_check_older_source", tag, latest, latestSource, status].map((word, i) => (i ? quote(word) : word)).join(" ");
+  const run = spawnSync("bash", ["-s"], { encoding: "utf8", input: `set -euo pipefail\n${source}\n${call}\n` });
+  return { status: run.status, log: run.stderr };
+}
+
+test("a candidate for an older commit may not replace a newer latest release", { skip: !hasBash }, () => {
+  const run = olderSource("v0.27.0-rc.2", "v0.27.0-rc.1", "abc", "behind");
+  assert.equal(run.status, 1);
+  assert.match(run.log, /v0\.27\.0-rc\.2 would replace v0\.27\.0-rc\.1 as the latest release/);
+  assert.equal(olderSource("v0.27.0-rc.10", "v0.27.0-rc.9", "abc", "behind").status, 1);
+});
+
+test("an older commit may be cut when its candidate sorts below the latest release", { skip: !hasBash }, () => {
+  assert.equal(olderSource("v0.26.0-rc.3", "v0.27.0-rc.1", "abc", "behind").status, 0);
+  assert.equal(olderSource("v0.27.0-rc.9", "v0.27.0-rc.10", "abc", "behind").status, 0);
+});
+
+test("a newer, identical or diverged commit may replace the latest release", { skip: !hasBash }, () => {
+  for (const status of ["ahead", "identical", "diverged"]) {
+    assert.equal(olderSource("v0.27.0-rc.2", "v0.27.0-rc.1", "abc", status).status, 0, status);
+  }
+  assert.equal(olderSource("v0.27.0-rc.1", "", "", "").status, 0);
+});
+
 test("--version wins over every source", { skip: !hasBash }, () => {
   const run = rcVersion("0.26.1", "0.25.3", "0.26.0", ["v0.26.0"]);
   assert.equal(run.status, 0);

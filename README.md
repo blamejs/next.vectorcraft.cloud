@@ -49,7 +49,9 @@ deb, rpm and tar.gz, FreeBSD x86_64 and aarch64 tarballs and `.pkg` packages, th
 signatures, `SHA256SUMS.txt` and `SHA3-512SUMS.txt`), as the release `v<version>-rc.<n>` of this
 repository, titled `VectorCraft <version> release candidate`. Each new candidate becomes the latest
 release, so the home page lists it under Releases. A candidate published after a newer one (a
-rerun of an older run) is not marked latest; it is listed on the Releases page. Candidates are for
+rerun of an older run) is not marked latest; it is listed on the Releases page. A candidate built
+from an older VectorCraft commit than the latest release is not marked latest either, whatever its
+tag. Candidates are for
 testing; there is no package repository.
 
 Each time `publish.yml` publishes a new `main` commit and the site check passes, its `rc` job cuts
@@ -68,7 +70,10 @@ to storytold/vectorcraft. The script prints each of the three and the one it use
 cannot be read, the script says so and uses the others; it stops when none can be read.
 `--version 0.27.0` sets the version. The rc number defaults to one more than the highest
 candidate number for that version in this repository's `v<version>-rc.*` tags, releases including
-drafts, and `RC-SOURCE.txt` at the tip of the `release` branch.
+drafts, and `RC-SOURCE.txt` at the tip of the `release` branch. Without `--dry-run`, the script
+stops when the VectorCraft commit is older than the commit the latest release was built from (the
+one named in that release's `RC-SOURCE.txt`) and the new tag would sort above the latest release's
+tag. To cut such a commit, give `--version` and an rc number that sort below the latest release.
 
 The script pushes a commit with no parent to the `release` branch: VectorCraft's tree at that
 commit, plus `.github/workflows/rc-release.yml` from the checked-out commit and `RC-SOURCE.txt`,
@@ -83,7 +88,8 @@ draft release `v<version>-rc.<n>`. The shared workflow's FreeBSD jobs write a `.
 FreeBSD tarball. On `release` the `freebsd-sign` job signs the FreeBSD tarballs and packages and
 adds the signatures to `SHA256SUMS.txt`. When every
 signature and checksum verifies, the `publish` job publishes the draft as the latest release, not
-a prerelease, unless a newer candidate is already the latest release. Flatpak OCI images are built
+a prerelease, unless a newer candidate is already the latest release or the latest release was
+built from a newer VectorCraft commit. Flatpak OCI images are built
 but not pushed to any registry. The About window's build commit is the commit on `release`, and
 `RC-SOURCE.txt` in that commit names the VectorCraft commit.
 

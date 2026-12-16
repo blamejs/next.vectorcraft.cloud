@@ -59,6 +59,25 @@ rc_default_version() {
   echo "$next"
 }
 
+# rc_tag_above <new-tag> <latest-tag>: succeeds when <new-tag> differs from <latest-tag> and sorts
+# above it with sort -V, as rc-release.yml orders tags when it picks the latest release. An empty
+# <latest-tag> means this repository has no latest release yet, and the function then fails.
+rc_tag_above() {
+  [[ -n $2 && $1 != "$2" && $(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1) == "$1" ]]
+}
+
+# rc_check_older_source <new-tag> <latest-tag> <latest-source> <compare-status>
+# Returns 1 with a message when the candidate <new-tag> would become the latest release in place of
+# <latest-tag> although its VectorCraft commit is older than <latest-source>, the commit <latest-tag>
+# was built from. <compare-status> is the status GitHub's compare API gives for
+# <latest-source>...<new commit>; "behind" means the new commit is an ancestor of <latest-source>.
+rc_check_older_source() {
+  if [[ $4 != behind ]] || ! rc_tag_above "$1" "$2"; then return 0; fi
+  echo "$1 would replace $2 as the latest release, but its VectorCraft commit is older than $3, which $2 was built from." >&2
+  echo "Cut a newer commit, or give --version and an rc number that sort below $2." >&2
+  return 1
+}
+
 # rc_version <--version value> <commit-version> <release-branch-version> <release-tags>
 # Prints the --version value when it is not empty, and otherwise what rc_default_version prints.
 # Returns 2 when the --version value is not an X.Y.Z version.
