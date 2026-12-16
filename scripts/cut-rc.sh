@@ -146,10 +146,11 @@ if [[ $dry_run == false ]]; then
       echo "could not read RC-SOURCE.txt at $latest_tag in $repo" >&2; exit 1
     }
     [[ $latest_source =~ ^[0-9a-f]{40}$ ]] || { echo "RC-SOURCE.txt at $latest_tag names no VectorCraft commit" >&2; exit 1; }
-    status=$(gh api "repos/$upstream/compare/$latest_source...$sha" --jq .status) || {
-      echo "could not compare VectorCraft $sha with $latest_source" >&2; exit 1
-    }
-    rc_check_older_source "v$version" "$latest_tag" "$latest_source" "$status" || exit 1
+    if status=$(gh api "repos/$upstream/compare/$latest_source...$sha" --jq .status); then
+      rc_check_older_source "v$version" "$latest_tag" "$latest_source" "$status" || exit 1
+    else
+      echo "warning: could not compare VectorCraft $sha with $latest_source, the source of $latest_tag" >&2
+    fi
   fi
 fi
 

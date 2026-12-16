@@ -436,15 +436,21 @@ jobs:
             latest=false
             echo "::warning::$current is newer than $TAG and stays the latest release."
           elif [ -n "$current" ] && [ "$current" != "$TAG" ]; then
-            # A candidate built from an older VectorCraft commit than the latest release (a rerun of an
-            # older cut) does not replace it, whatever its tag.
+            # Compare the VectorCraft commits before marking a higher tag latest.
             current_source="$(gh api "repos/$GH_REPO/contents/RC-SOURCE.txt?ref=$current" \
               -H 'Accept: application/vnd.github.raw+json' | sed -n 's/^vectorcraft=//p')"
             if ! printf '%s\n' "$current_source" | grep -qxE '[0-9a-f]{40}'; then
               echo "::error::RC-SOURCE.txt at $current names no VectorCraft commit."; exit 1
             fi
-            order="$(gh api "repos/storytold/vectorcraft/compare/$current_source...$SOURCE" --jq .status)"
-            if [ "$order" = behind ]; then
+            err="$RUNNER_TEMP/compare.err"
+            if ! order="$(gh api "repos/storytold/vectorcraft/compare/$current_source...$SOURCE" --jq .status 2>"$err")"; then
+              if grep -q 'HTTP 404' "$err"; then
+                echo "::warning::GitHub returned HTTP 404 when comparing VectorCraft commits $SOURCE and $current_source. $TAG will be marked latest."
+              else
+                cat "$err" >&2
+                exit 1
+              fi
+            elif [ "$order" = behind ]; then
               latest=false
               echo "::warning::$TAG is built from $SOURCE, which is older than $current_source, the source of $current; $current stays the latest release."
             fi
