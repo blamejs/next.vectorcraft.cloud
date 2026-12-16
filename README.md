@@ -49,8 +49,9 @@ deb, rpm and tar.gz, FreeBSD x86_64 and aarch64 tarballs and `.pkg` packages, th
 signatures, `SHA256SUMS.txt` and `SHA3-512SUMS.txt`), as the release `v<version>-rc.<n>` of this
 repository, titled `VectorCraft <version> release candidate`. Each new candidate becomes the latest
 release, so the home page lists it under Releases. A candidate published after a newer one (a
-rerun of an older run) is not marked latest; it is listed on the Releases page. Candidates are for
-testing; there is no package repository.
+rerun of an older run) is not marked latest; it is listed on the Releases page. A candidate built
+from an older VectorCraft commit than the latest release is not marked latest either, whatever its
+tag. Candidates are for testing; there is no package repository.
 
 Each time `publish.yml` publishes a new `main` commit and the site check passes, its `rc` job cuts
 the next candidate from that commit. To cut one by hand, run this from an up-to-date `main`:
@@ -60,10 +61,18 @@ scripts/cut-rc.sh [<vectorcraft-ref> [<rc-number>]]
 ```
 
 `<vectorcraft-ref>` is a branch, tag or commit of storytold/vectorcraft and defaults to `main`. The
-version is the minor version after the one in VectorCraft's `Cargo.toml` at that commit (0.25.3
-gives 0.26.0); `--version 0.27.0` sets it. The rc number defaults to one more than the highest
+version is the minor version after the newest of three versions: the one in VectorCraft's
+`Cargo.toml` at that commit, the one in `Cargo.toml` on VectorCraft's `release` branch, and
+VectorCraft's newest `vX.Y.Z` release, drafts included (0.26.0 gives 0.27.0). Release candidate and
+nightly releases do not count, and draft releases are listed only when the gh token has push access
+to storytold/vectorcraft. The script prints each of the three and the one it used. When one of them
+cannot be read, the script says so and uses the others; it stops when none can be read.
+`--version 0.27.0` sets the version. The rc number defaults to one more than the highest
 candidate number for that version in this repository's `v<version>-rc.*` tags, releases including
-drafts, and `RC-SOURCE.txt` at the tip of the `release` branch.
+drafts, and `RC-SOURCE.txt` at the tip of the `release` branch. Without `--dry-run`, the script
+stops when the VectorCraft commit is older than the commit the latest release was built from (the
+one named in that release's `RC-SOURCE.txt`) and the new tag would sort above the latest release's
+tag. To cut such a commit, give `--version` and an rc number that sort below the latest release.
 
 The script pushes a commit with no parent to the `release` branch: VectorCraft's tree at that
 commit, plus `.github/workflows/rc-release.yml` from the checked-out commit and `RC-SOURCE.txt`,
@@ -77,9 +86,11 @@ workflow file is pinned to a commit; it calls its own actions at `@main`. The fi
 draft release `v<version>-rc.<n>`. The shared workflow's FreeBSD jobs write a `.pkg` beside each
 FreeBSD tarball. On `release` the `freebsd-sign` job signs the FreeBSD tarballs and packages and
 adds the signatures to `SHA256SUMS.txt`. When every
-signature and checksum verifies, the `publish` job publishes the draft as the latest release, not
-a prerelease, unless a newer candidate is already the latest release. Flatpak OCI images are built
-but not pushed to any registry. The About window's build commit is the commit on `release`, and
+signature and checksum verifies, the `publish` job publishes the draft as a regular release. The
+job keeps the current latest release if the candidate's tag sorts below the latest release's tag
+or the candidate's VectorCraft commit is older than the latest release's commit.
+Flatpak OCI images are built but not pushed to any
+registry. The About window's build commit is the commit on `release`, and
 `RC-SOURCE.txt` in that commit names the VectorCraft commit.
 
 `scripts/cut-rc.sh --dry-run [<vectorcraft-ref>]` pushes the same tree to the `rc-dry-run` branch

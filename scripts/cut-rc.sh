@@ -9,9 +9,15 @@
 #                      X.Y.Z in this repository's vX.Y.Z-rc.* tags, releases including drafts,
 #                      and RC-SOURCE.txt at the tip of the release branch)
 #   --version X.Y.Z    the version the candidate is for (default: the minor version after the
-#                      version in VectorCraft's Cargo.toml at that commit, so 0.25.3 gives 0.26.0)
+#                      newest of three versions: the one in VectorCraft's Cargo.toml at that
+#                      commit, the one in Cargo.toml on VectorCraft's release branch, and
+#                      VectorCraft's newest X.Y.Z release, drafts included, so 0.26.0 gives
+#                      0.27.0; rc and nightly releases are skipped)
 #   --dry-run          push to `rc-dry-run` instead: every platform except macOS is built, nothing
 #                      is signed and no release is made
+#
+# Without --dry-run, the script stops when the VectorCraft commit is older than the one the latest
+# release of this repository was built from and the new tag would sort above that release's tag.
 #
 # Run it from a clone of this repository, with the branch checked out whose
 # .github/workflows/rc-release.yml should build the candidate (normally main, up to date). It
@@ -26,6 +32,7 @@
 # start a run here: when its `on:` block names release, rc-dry-run or workflow_run, or has a push
 # trigger without a branches filter. The working tree and the index are not changed.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/rc-version.sh"
 
 upstream=storytold/vectorcraft
 branch=release
@@ -37,7 +44,7 @@ while [[ $# -gt 0 ]]; do
     --version)
       [[ $# -ge 2 ]] || { echo "--version needs a value" >&2; exit 2; }
       base_version=$2; shift 2 ;;
-    -h | --help) sed -n '2,27p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,33p' "$0"; exit 0 ;;
     -*) echo "unknown option $1" >&2; exit 2 ;;
     *) break ;;
   esac
@@ -68,15 +75,30 @@ fonts=$(git show "$sha:.github/workflows/release.yml" | grep -oE 'craft-fonts-re
 [[ -n $fonts ]] || { echo "no craft-fonts-ref in VectorCraft's release.yml at $sha" >&2; exit 1; }
 
 # The version: X.Y.Z-rc.N.
-semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+commit_version=
+release_version=
+release_tags=
 if [[ -z $base_version ]]; then
-  cargo=$(git show "$sha:Cargo.toml" | sed -n '/^\[workspace\.package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
-  cargo=${cargo%%-*}
-  [[ $cargo =~ $semver ]] || { echo "could not read the version from VectorCraft's Cargo.toml at $sha: $cargo" >&2; exit 1; }
-  base_version="${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 1)).0"
-  echo "VectorCraft's Cargo.toml has $cargo; the candidate is for $base_version"
+  # Prints the first [workspace.package] version and reads Cargo.toml through EOF.
+  cargo_version() {
+    sed -n '/^\[workspace\.package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' | sed -n '1p'
+  }
+  if ! commit_version=$(git show "$sha:Cargo.toml" | cargo_version); then
+    echo "could not read VectorCraft's Cargo.toml at $sha" >&2
+    commit_version=
+  fi
+  if ! release_version=$(gh api "repos/$upstream/contents/Cargo.toml?ref=release" \
+    -H 'Accept: application/vnd.github.raw+json' | cargo_version); then
+    echo "could not read Cargo.toml on the release branch of $upstream" >&2
+    release_version=
+  fi
+  # Draft releases are listed only when the gh token has push access to the upstream repository.
+  if ! release_tags=$(gh api --paginate "repos/$upstream/releases" --jq '.[].tag_name'); then
+    echo "could not list the releases of $upstream" >&2
+    release_tags=
+  fi
 fi
-[[ $base_version =~ $semver ]] || { echo "--version must look like 0.26.0, not $base_version" >&2; exit 2; }
+base_version=$(rc_version "$base_version" "$commit_version" "$release_version" "$release_tags") || exit $?
 if [[ -z $rc ]]; then
   tags=$(gh api --paginate "repos/$repo/tags" --jq '.[].name') || {
     echo "could not list tags in $repo" >&2; exit 1
@@ -105,6 +127,31 @@ version="$base_version-rc.$rc"
 if [[ $dry_run == false ]] && gh release view "v$version" --repo "$repo" --json isDraft --jq .isDraft 2>/dev/null | grep -qx false; then
   echo "v$version is already published in $repo; choose another rc number" >&2
   exit 1
+fi
+# A candidate for an older VectorCraft commit (a rerun of an older cut) must not become the latest
+# release in place of a candidate built from a newer commit.
+if [[ $dry_run == false ]]; then
+  latest_err=$(mktemp)
+  latest_ok=true
+  latest_tag=$(gh api "repos/$repo/releases/latest" --jq .tag_name 2>"$latest_err") || latest_ok=false
+  latest_log=$(<"$latest_err")
+  rm -f "$latest_err"
+  if [[ $latest_ok == false ]]; then
+    grep -qE '\(HTTP 404\)$' <<<"$latest_log" || {
+      printf 'could not read the latest release of %s\n%s\n' "$repo" "$latest_log" >&2; exit 1
+    }
+  elif rc_tag_above "v$version" "$latest_tag"; then
+    latest_source=$(gh api "repos/$repo/contents/RC-SOURCE.txt?ref=$latest_tag" \
+      -H 'Accept: application/vnd.github.raw+json' | sed -n 's/^vectorcraft=//p') || {
+      echo "could not read RC-SOURCE.txt at $latest_tag in $repo" >&2; exit 1
+    }
+    [[ $latest_source =~ ^[0-9a-f]{40}$ ]] || { echo "RC-SOURCE.txt at $latest_tag names no VectorCraft commit" >&2; exit 1; }
+    if status=$(gh api "repos/$upstream/compare/$latest_source...$sha" --jq .status); then
+      rc_check_older_source "v$version" "$latest_tag" "$latest_source" "$status" || exit 1
+    else
+      echo "warning: could not compare VectorCraft $sha with $latest_source, the source of $latest_tag" >&2
+    fi
+  fi
 fi
 
 # The VectorCraft workflows that its Rust code reads with include_str! or include_bytes!.
