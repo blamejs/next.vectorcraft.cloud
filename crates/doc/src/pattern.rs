@@ -1,0 +1,3181 @@
+//! Pattern swatches (Object → Pattern) and live Repeats (Object → Repeat): data and pure math.
+//!
+//! **Patterns.** A [`PatternDef`] is a named tile: art plus a tile rectangle and a tile type
+//! (grid, brick by row/column, hex by column/row). Pattern space has the tile's top-left at the
+//! origin; instance `(i, j)` is the art translated by `-tile.origin + tile_offset(i, j)`. A
+//! [`Paint::Pattern`] maps pattern space into the document with its own `xf` (identity = tiles
+//! anchored at the document origin, like Illustrator's ruler origin). Every tiling is periodic
+//! on a rectangular *super-tile* ([`PatternDef::period`]), which is what renderers rasterize and
+//! what SVG `<pattern>` elements repeat.
+//!
+//! **Repeats.** A [`RepeatSpec`] holds source art and a radial / grid / mirror arrangement; the
+//! instances are the source under [`repeat_transforms`] (evaluated on demand like blends).
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use craft_geom::{Affine, Point, Rect, Vec2};
+use serde::{Deserialize, Serialize};
+use vectorcraft_color::{Color, Paint};
+
+use crate::Document;
+use crate::appearance::AppearanceItem;
+use crate::node::{Node, NodeId, NodeKind};
+use crate::repeater::{RepeatInstance, RepeaterGrid};
+
+fn half() -> f64 {
+    0.5
+}
+fn five() -> u32 {
+    5
+}
+fn seventy() -> f32 {
+    70.0
+}
+fn yes() -> bool {
+    true
+}
+fn three() -> u32 {
+    3
+}
+fn full_turn() -> f64 {
+    360.0
+}
+
+// =====================================================================================
+// Patterns
+// =====================================================================================
+
+/// Pattern Options → Tile Type.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum TileType {
+    #[default]
+    Grid,
+    /// Rows shifted horizontally by `offset` × tile width (0.5 = half brick).
+    BrickByRow {
+        #[serde(default = "half")]
+        offset: f64,
+    },
+    /// Columns shifted vertically by `offset` × tile height.
+    BrickByColumn {
+        #[serde(default = "half")]
+        offset: f64,
+    },
+    /// Hexagonal tiles in columns: columns ¾ tile width apart, odd columns shifted half a tile down.
+    HexByColumn,
+    /// Hexagonal tiles in rows: rows ¾ tile height apart, odd rows shifted half a tile right.
+    HexByRow,
+}
+
+impl TileType {
+    pub fn id(&self) -> &'static str {
+        match self {
+            TileType::Grid => "grid",
+            TileType::BrickByRow { .. } => "brickByRow",
+            TileType::BrickByColumn { .. } => "brickByColumn",
+            TileType::HexByColumn => "hexByColumn",
+            TileType::HexByRow => "hexByRow",
+        }
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            TileType::Grid => "Grid",
+            TileType::BrickByRow { .. } => "Brick by Row",
+            TileType::BrickByColumn { .. } => "Brick by Column",
+            TileType::HexByColumn => "Hex by Column",
+            TileType::HexByRow => "Hex by Row",
+        }
+    }
+    /// Parse an id (`grid`, `brickByRow`, `brick-row`, …) with an optional brick offset.
+    pub fn parse(s: &str, offset: Option<f64>) -> Option<Self> {
+        let o = offset.unwrap_or(0.5);
+        Some(match s.to_ascii_lowercase().replace(['-', '_', ' '], "").as_str() {
+            "grid" => TileType::Grid,
+            "brickbyrow" | "brickrow" | "brick" => TileType::BrickByRow { offset: o },
+            "brickbycolumn" | "brickcolumn" | "brickcol" => TileType::BrickByColumn { offset: o },
+            "hexbycolumn" | "hexcolumn" | "hexcol" | "hex" => TileType::HexByColumn,
+            "hexbyrow" | "hexrow" => TileType::HexByRow,
+            _ => return None,
+        })
+    }
+    pub const IDS: [&'static str; 5] = ["grid", "brickByRow", "brickByColumn", "hexByColumn", "hexByRow"];
+
+    /// Column / row steps for a `w`×`h` tile (the hex types pack columns/rows at ¾).
+    pub fn steps(&self, w: f64, h: f64) -> (f64, f64) {
+        match self {
+            TileType::HexByColumn => (w * 0.75, h),
+            TileType::HexByRow => (w, h * 0.75),
+            _ => (w, h),
+        }
+    }
+}
+
+/// Do boxes `a` and `b` touch or overlap?
+fn near(a: Rect, b: Rect) -> bool {
+    a.x0 <= b.x1 && a.x1 >= b.x0 && a.y0 <= b.y1 && a.y1 >= b.y0
+}
+
+/// Instance indices `(i0, i1, j0, j1)`: columns `i0..=i1` of rows `j0..=j1`.
+type IndexRange = (i64, i64, i64, i64);
+
+/// The integers in the closed ranges `spans`, each once, ascending (`up`) or descending.
+fn walk(spans: impl IntoIterator<Item = (i64, i64)>, up: bool) -> Vec<i64> {
+    let mut spans: Vec<(i64, i64)> = spans.into_iter().collect();
+    spans.sort_unstable();
+    let mut out: Vec<i64> = vec![];
+    for (a, b) in spans {
+        let a = out.last().map_or(a, |&l| a.max(l + 1));
+        out.extend(a..=b);
+    }
+    if !up {
+        out.reverse();
+    }
+    out
+}
+
+/// Position of instance (column `i`, row `j`) for a `w`×`h` tile. `(0, 0)` is at the origin.
+pub fn tile_offset(tt: TileType, w: f64, h: f64, i: i64, j: i64) -> Vec2 {
+    let (i_f, j_f) = (i as f64, j as f64);
+    let frac = |v: f64| v - v.floor();
+    match tt {
+        TileType::Grid => Vec2::new(i_f * w, j_f * h),
+        TileType::BrickByRow { offset } => Vec2::new(i_f * w + frac(j_f * offset) * w, j_f * h),
+        TileType::BrickByColumn { offset } => Vec2::new(i_f * w, j_f * h + frac(i_f * offset) * h),
+        TileType::HexByColumn => Vec2::new(i_f * w * 0.75, j_f * h + if i.rem_euclid(2) == 1 { h / 2.0 } else { 0.0 }),
+        TileType::HexByRow => Vec2::new(i_f * w + if j.rem_euclid(2) == 1 { w / 2.0 } else { 0.0 }, j_f * h * 0.75),
+    }
+}
+
+/// Smallest `q` in 1..=24 with `q·offset` (almost) an integer (24 when none is).
+fn brick_repeat(offset: f64) -> f64 {
+    for q in 1..=24 {
+        let v = q as f64 * offset;
+        if (v - v.round()).abs() < 1e-6 {
+            return q as f64;
+        }
+    }
+    24.0
+}
+
+/// Size of the rectangular super-tile a tiling repeats on.
+pub fn tile_period(tt: TileType, w: f64, h: f64) -> (f64, f64) {
+    match tt {
+        TileType::Grid => (w, h),
+        TileType::BrickByRow { offset } => (w, h * brick_repeat(offset)),
+        TileType::BrickByColumn { offset } => (w * brick_repeat(offset), h),
+        TileType::HexByColumn => (w * 1.5, h),
+        TileType::HexByRow => (w, h * 1.5),
+    }
+}
+
+/// Pattern Options → Overlap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Overlap {
+    /// Right in front (default: left in front).
+    #[serde(default)]
+    pub right_in_front: bool,
+    /// Bottom in front (default: top in front).
+    #[serde(default)]
+    pub bottom_in_front: bool,
+}
+
+/// A pattern swatch definition.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatternDef {
+    pub name: String,
+    /// Tile rectangle in the art's coordinates.
+    pub tile: Rect,
+    #[serde(default)]
+    pub tile_type: TileType,
+    pub art: Vec<Arc<Node>>,
+    #[serde(default)]
+    pub overlap: Overlap,
+    /// Size Tile to Art: the tile is the art bounds grown by the spacing.
+    #[serde(default)]
+    pub size_tile_to_art: bool,
+    /// Move Tile with Art: in pattern editing mode, a move of all of the tile art moves the tile by
+    /// the same offset.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub move_tile_with_art: bool,
+    #[serde(default)]
+    pub h_spacing: f64,
+    #[serde(default)]
+    pub v_spacing: f64,
+    /// Pattern editing preview: copies per side (3, 5, 7, 9).
+    #[serde(default = "five")]
+    pub copies: u32,
+    /// Dim Copies to (percent opacity of the preview copies).
+    #[serde(default = "seventy")]
+    pub dim_copies: f32,
+    #[serde(default = "yes")]
+    pub show_tile_edge: bool,
+    /// Show Swatch Bounds: pattern editing mode outlines the part of the tiling the swatch repeats
+    /// (the tile, or the period of a brick or hex tiling), dashed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_swatch_bounds: bool,
+}
+
+impl PatternDef {
+    /// A pattern of `art` whose tile is the art's bounds.
+    pub fn new(name: &str, art: Vec<Arc<Node>>) -> Self {
+        let tile = crate::live::nodes_bounds(&art).unwrap_or(Rect::new(0.0, 0.0, 10.0, 10.0));
+        Self {
+            name: name.to_string(),
+            tile,
+            tile_type: TileType::Grid,
+            art,
+            overlap: Overlap::default(),
+            size_tile_to_art: false,
+            move_tile_with_art: false,
+            h_spacing: 0.0,
+            v_spacing: 0.0,
+            copies: 5,
+            dim_copies: 70.0,
+            show_tile_edge: true,
+            show_swatch_bounds: false,
+        }
+    }
+    pub fn width(&self) -> f64 {
+        self.tile.width().max(1e-3)
+    }
+    pub fn height(&self) -> f64 {
+        self.tile.height().max(1e-3)
+    }
+    /// Visual bounds of the art (stroke included).
+    pub fn art_bounds(&self) -> Option<Rect> {
+        self.art.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.visual_bounds()))
+    }
+    /// Re-derive the tile from the art (Size Tile to Art).
+    pub fn fit_tile_to_art(&mut self) {
+        if let Some(b) = crate::live::nodes_bounds(&self.art) {
+            self.tile = Rect::new(b.x0 - self.h_spacing / 2.0, b.y0 - self.v_spacing / 2.0, b.x1 + self.h_spacing / 2.0, b.y1 + self.v_spacing / 2.0);
+        }
+    }
+    /// Offset of instance (column `i`, row `j`) in pattern space.
+    pub fn offset(&self, i: i64, j: i64) -> Vec2 {
+        tile_offset(self.tile_type, self.width(), self.height(), i, j)
+    }
+    /// The rectangular period of the tiling (the super-tile).
+    pub fn period(&self) -> (f64, f64) {
+        tile_period(self.tile_type, self.width(), self.height())
+    }
+    /// The swatch bounds (Show Swatch Bounds): the period of the tiling from the tile's origin.
+    pub fn swatch_bounds(&self) -> Rect {
+        let (w, h) = self.period();
+        Rect::from_origin_size(self.tile.origin(), (w, h))
+    }
+    /// Maps the art's coordinates into pattern space for instance offset `o`.
+    pub fn instance_xf(&self, o: Vec2) -> Affine {
+        Affine::translate(o - self.tile.origin().to_vec2())
+    }
+    /// Offsets (pattern space) of every instance whose art touches `region` (pattern space), in
+    /// paint order: the instances "in front" per [`Overlap`] come last.
+    pub fn offsets_covering(&self, region: Rect) -> Vec<Vec2> {
+        let Some((boxes, ranges)) = self.covering_ranges(region) else {
+            return vec![];
+        };
+        let hits = |o: Vec2| {
+            boxes.iter().any(|&ab| {
+                let r = ab + o;
+                r.x0 < region.x1 && r.x1 > region.x0 && r.y0 < region.y1 && r.y1 > region.y0
+            })
+        };
+        // Paint order: rows, then columns, each in the order [`Overlap`] puts in front last. The
+        // walk visits each position of the boxes' ranges once, and none between them; the hits come
+        // in that order, with no set and no sort of the hits.
+        let mut out = vec![];
+        for j in walk(ranges.iter().map(|r| (r.2, r.3)), self.overlap.bottom_in_front) {
+            let cols = ranges.iter().filter(|r| (r.2..=r.3).contains(&j)).map(|r| (r.0, r.1));
+            for i in walk(cols, self.overlap.right_in_front) {
+                let o = self.offset(i, j);
+                if hits(o) {
+                    out.push(o);
+                }
+            }
+        }
+        out
+    }
+    /// The boxes (pattern space, relative to an instance's offset) [`Self::offsets_covering`]
+    /// tests against `region`, with the index ranges `(i0, i1, j0, j1)` it walks for each, or
+    /// `None` where it places nothing.
+    fn covering_ranges(&self, region: Rect) -> Option<(Vec<Rect>, Vec<IndexRange>)> {
+        let (w, h) = (self.width(), self.height());
+        let origin = self.tile.origin().to_vec2();
+        // An instance is counted where the box round its art and its tile reaches the region: the
+        // art's own box can fall short of what the art paints (effects, symbol instances measured
+        // without their symbols), and the box round both reaches farther.
+        // Art that lies more than a tile's size from its tile (images in the tiles of some .ai
+        // files come in thousands of points away) is counted where its own box or the tile
+        // reaches the region, each apart: the box round both would count every position in
+        // between, thousands of instances whose art lies far outside the region. There, what
+        // paints outside both boxes isn't counted.
+        let tile = self.tile - origin;
+        let boxes = match self.art_bounds().map(|b| b - origin) {
+            Some(art) if near(art, tile.inflate(w, h)) => vec![art.union(tile)],
+            Some(art) => vec![art, tile],
+            None => vec![tile],
+        };
+        let (sx, sy) = self.tile_type.steps(w, h);
+        // Shifts of brick/hex rows or columns are < one tile.
+        // A region whose tile indices do not fit in integers (or are not finite) gives none, as does
+        // one with no positions, or whose walk would visit more than 250,000 positions for any box
+        // or for all boxes together (positions both boxes' ranges hold count once). Ranges are
+        // inclusive: `i0..=i1` is `i1 - i0 + 1` columns.
+        let index = |v: f64| (v.abs() < 9.0e18).then_some(v as i64);
+        let mut ranges: Vec<IndexRange> = Vec::with_capacity(boxes.len());
+        let mut total = 0i64;
+        for ab in &boxes {
+            let (Some(i0), Some(i1), Some(j0), Some(j1)) = (
+                index(((region.x0 - ab.x1 - w) / sx).floor()),
+                index(((region.x1 - ab.x0 + w) / sx).ceil()),
+                index(((region.y0 - ab.y1 - h) / sy).floor()),
+                index(((region.y1 - ab.y0 + h) / sy).ceil()),
+            ) else {
+                return None;
+            };
+            let (i0, i1, j0, j1) = (i0 - 1, i1 + 1, j0 - 1, j1 + 1);
+            let span = |a: i64, b: i64| b.saturating_sub(a).saturating_add(1).max(0);
+            let (ni, nj) = (span(i0, i1), span(j0, j1));
+            // Each box is checked alone first: counts that saturate would cancel in the total.
+            if i1 <= i0 || j1 <= j0 || ni.saturating_mul(nj) > 250_000 {
+                return None;
+            }
+            let shared: i64 = ranges.iter().map(|r| span(i0.max(r.0), i1.min(r.1)).saturating_mul(span(j0.max(r.2), j1.min(r.3)))).sum();
+            total = total.saturating_add(ni.saturating_mul(nj)).saturating_sub(shared);
+            ranges.push((i0, i1, j0, j1));
+        }
+        (total <= 250_000).then_some((boxes, ranges))
+    }
+    /// Offsets of the pattern-editing preview copies (`copies`×`copies` around the tile, the
+    /// centre `(0, 0)` excluded), in row-major order (not paint order).
+    pub fn preview_offsets(&self) -> Vec<Vec2> {
+        let k = (self.copies.clamp(1, 15) / 2) as i64;
+        let mut out = vec![];
+        for j in -k..=k {
+            for i in -k..=k {
+                if (i, j) != (0, 0) {
+                    out.push(self.offset(i, j));
+                }
+            }
+        }
+        out
+    }
+    /// Offsets of every pattern-editing preview copy, including the centre tile, in the same paint
+    /// order [`offsets_covering`] uses for [`Overlap`].
+    pub fn preview_offsets_in_paint_order(&self) -> Vec<Vec2> {
+        let k = (self.copies.clamp(1, 15) / 2) as i64;
+        let (i0, i1, j0, j1) = (-k, k, -k, k);
+        let mut out = vec![];
+        let rows: Vec<i64> = if self.overlap.bottom_in_front { (j0..=j1).collect() } else { (j0..=j1).rev().collect() };
+        for &j in &rows {
+            let cols: Vec<i64> = if self.overlap.right_in_front { (i0..=i1).collect() } else { (i0..=i1).rev().collect() };
+            for i in cols {
+                out.push(self.offset(i, j));
+            }
+        }
+        out
+    }
+    /// Preview copies drawn before and after the centre tile in [`Self::preview_offsets_in_paint_order`],
+    /// for one dimmed composite each (the centre tile is drawn at full strength between them).
+    pub fn preview_offsets_dimmed_sides(&self) -> (Vec<Vec2>, Vec<Vec2>) {
+        let mut before = vec![];
+        let mut after = vec![];
+        let mut past_center = false;
+        for o in self.preview_offsets_in_paint_order() {
+            if o.x == 0.0 && o.y == 0.0 {
+                past_center = true;
+            } else if past_center {
+                after.push(o);
+            } else {
+                before.push(o);
+            }
+        }
+        (before, after)
+    }
+    /// Instances covering `region` (document space) as plain nodes for a pattern painted with
+    /// `paint_xf` (pattern space → document), fresh-id-less (id 0). Used by exporters and Distort
+    /// Pattern Fills; Expand uses [`Self::instances_in_with`].
+    pub fn instances_in(&self, paint_xf: Affine, region: Rect) -> Vec<Node> {
+        self.instances_in_with(paint_xf, region, false)
+    }
+    /// [`Self::instances_in`], each instance placed with `scaling` (what scales with `paint_xf`
+    /// besides geometry).
+    pub fn instances_in_with(&self, paint_xf: Affine, region: Rect, scaling: impl Into<crate::node::Scaling>) -> Vec<Node> {
+        self.place_tiles(paint_xf, region, scaling.into(), false).unwrap_or_default()
+    }
+
+    /// Place tiles for an envelope, reserving their artwork before cloning them in a bounded expansion.
+    pub fn instances_in_for_warp(&self, paint_xf: Affine, region: Rect) -> Option<Vec<Node>> {
+        self.place_tiles(paint_xf, region, false.into(), true)
+    }
+
+    fn place_tiles(&self, paint_xf: Affine, region: Rect, scaling: crate::node::Scaling, bounded: bool) -> Option<Vec<Node>> {
+        let offsets = self.offsets_covering(paint_xf.inverse().transform_rect_bbox(region));
+        if bounded
+            && !crate::live::reserve_placement_work(|| {
+                let tile_size = self.art.iter().map(|a| a.count_with_masks()).fold(0usize, usize::saturating_add);
+                offsets.len().saturating_mul(tile_size)
+            })
+        {
+            return None;
+        }
+        let mut out = vec![];
+        for o in offsets {
+            let m = paint_xf * self.instance_xf(o);
+            for a in &self.art {
+                let mut n = (**a).clone();
+                place_art(&mut n, m, scaling);
+                zero_ids(&mut n);
+                out.push(n);
+            }
+        }
+        Some(out)
+    }
+}
+
+/// Transform pattern art `n` by `m` with `scaling`, as a pattern places its art: the opacity masks
+/// in it move with it, unlinked ones included (the canvas draws a tile's art and masks together).
+pub fn place_art(n: &mut Node, m: Affine, scaling: impl Into<crate::node::Scaling>) {
+    let scaling = scaling.into();
+    n.transform(m, scaling);
+    place_unlinked_masks(n, m, scaling);
+}
+
+/// Transform the art of the unlinked opacity masks of `n` and its descendants by `m`, the masks
+/// inside mask art included.
+pub(crate) fn place_unlinked_masks(n: &mut Node, m: Affine, scaling: crate::node::Scaling) {
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        let linked = mask.linked;
+        let art = Arc::make_mut(&mut mask.art);
+        // A linked mask's art moved with `n`; an unlinked one's moves here.
+        if !linked {
+            art.transform(m, scaling);
+        }
+        place_unlinked_masks(art, m, scaling);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        place_unlinked_masks(Arc::make_mut(c), m, scaling);
+    }
+}
+
+/// Change the visible paints of a generated copy without adding a fill or stroke.
+pub(crate) fn color_repeat_copy(node: &mut Node, color: &Paint) {
+    color_repeat_copy_for_plate(node, color, color);
+}
+
+/// [`color_repeat_copy`] with `plate` as the source paint that brushed strokes keep for print
+/// plates: the sampled paint before a plate separated `color` from it.
+pub(crate) fn color_repeat_copy_for_plate(node: &mut Node, color: &Paint, plate: &Paint) {
+    if matches!(node.kind, NodeKind::SymbolInstance { .. }) {
+        // Resolve paints lazily with the symbol, retaining the renderer's symbol work budget.
+        let mut extras = node.extras_mut();
+        extras.repeater_color = Some(Box::new(color.clone()));
+        extras.plate_repeater_color = (plate != color).then(|| Box::new(plate.clone()));
+        return;
+    }
+    let colorize = |paint: &mut Paint, inks: &mut crate::PaintSources| {
+        if !paint.is_none() {
+            *paint = color.clone();
+            *inks = None;
+        }
+    };
+    let colorize_items = |items: &mut [AppearanceItem]| {
+        for item in items {
+            match item {
+                AppearanceItem::Fill(fill) => colorize(&mut fill.paint, &mut fill.source_inks),
+                AppearanceItem::Stroke(stroke) => {
+                    if stroke.visible
+                        && !stroke.paint.is_none()
+                        && let Some(source) = stroke.plate_source.as_deref_mut()
+                    {
+                        *source = plate.clone();
+                    }
+                    colorize(&mut stroke.paint, &mut stroke.source_inks);
+                }
+            }
+        }
+    };
+    if !node.appearance.items.is_empty() {
+        colorize_items(&mut node.appearance.items);
+    }
+    if let NodeKind::Text(text) = &mut node.kind {
+        if let Some(path) = &mut text.type_path_paint {
+            colorize_items(&mut path.items);
+        }
+        for run in &mut text.runs {
+            colorize(&mut run.style.fill, &mut run.style.fill_source_inks);
+            colorize(&mut run.style.stroke, &mut run.style.stroke_source_inks);
+        }
+    }
+    if let NodeKind::Mesh(mesh) = &mut node.kind {
+        for point in &mut mesh.points {
+            point.set_paint(color);
+        }
+    }
+    if let NodeKind::Repeat(spec) = &mut node.kind {
+        let len = spec.repeated().len();
+        for child in &mut spec.source[..len] {
+            color_repeat_copy_for_plate(Arc::make_mut(child), color, plate);
+        }
+    } else if let Some(children) = node.children_mut() {
+        for child in children {
+            color_repeat_copy_for_plate(Arc::make_mut(child), color, plate);
+        }
+    }
+}
+
+fn zero_ids(n: &mut Node) {
+    n.id = NodeId(0);
+    if let Some(ch) = n.children_mut() {
+        for c in ch.iter_mut() {
+            zero_ids(Arc::make_mut(c));
+        }
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
+        zero_ids(Arc::make_mut(&mut mask.art));
+    }
+}
+
+/// Pattern editing mode state (lives in the document so undo and the renderer see it).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatternEdit {
+    /// Pattern being edited.
+    pub pattern: String,
+    /// The temporary layer holding the tile art while editing.
+    pub layer: NodeId,
+    /// The definition before editing (restored by Cancel); `None` when Make created it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<PatternDef>,
+}
+
+/// Name of the temporary pattern-editing layer.
+pub const PATTERN_EDIT_LAYER: &str = "Pattern Editing Mode";
+
+/// A pattern paint (identity placement).
+pub fn pattern_paint(name: &str) -> Paint {
+    Paint::Pattern { pattern: name.to_string(), xf: Affine::IDENTITY }
+}
+
+/// Does `n` (not its children) paint any fill/stroke with pattern `name` (any pattern for `None`)?
+/// Type's type path counts with its own fills and strokes.
+pub fn uses_pattern(n: &Node, name: Option<&str>) -> bool {
+    let type_path = match &n.kind {
+        NodeKind::Text(t) => t.type_path_paint.as_deref().map_or(&[][..], |a| a.items.as_slice()),
+        _ => &[],
+    };
+    n.appearance.items.iter().chain(type_path).any(|it| {
+        let p = match it {
+            AppearanceItem::Fill(f) => &f.paint,
+            AppearanceItem::Stroke(s) => &s.paint,
+        };
+        matches!(p, Paint::Pattern { pattern, .. } if name.is_none_or(|nm| nm == pattern))
+    })
+}
+
+/// Transform Patterns without Transform Objects: `m` moves the pattern tiles of `n` and of
+/// everything inside it, and the art stays where it is. A generated art object keeps the move, so
+/// its art drawn again has its tiles moved too.
+pub fn transform_patterns_only(n: &mut Node, m: Affine) {
+    transform_pattern_paints(n, m);
+    if let Some(g) = n.extras_if_any().and_then(|e| e.generated.as_deref_mut()) {
+        g.pattern_transform = m * g.pattern_transform;
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        transform_patterns_only(Arc::make_mut(c), m);
+    }
+}
+
+/// Apply `m` to the pattern placement of every pattern paint of `n` (Transform Patterns), those of
+/// type's type path included.
+pub fn transform_pattern_paints(n: &mut Node, m: Affine) {
+    // Without pattern paints there is nothing to change: don't copy the shared appearance.
+    let patterned = |it: &AppearanceItem| {
+        matches!(it, AppearanceItem::Fill(f) if matches!(f.paint, Paint::Pattern { .. }))
+            || matches!(it, AppearanceItem::Stroke(s) if matches!(s.paint, Paint::Pattern { .. })
+                || matches!(s.plate_source.as_deref(), Some(Paint::Pattern { .. })))
+    };
+    if n.appearance.items.iter().any(patterned) {
+        move_pattern_tiles(n.appearance.items.iter_mut(), m);
+    }
+    if let NodeKind::Text(t) = &mut n.kind
+        && let Some(ap) = t.type_path_paint.as_deref_mut()
+    {
+        move_pattern_tiles(ap.items.iter_mut(), m);
+    }
+}
+
+/// Apply `m` to the pattern placement of each pattern paint of `items`, a stroke's plate source
+/// included.
+fn move_pattern_tiles<'a>(items: impl Iterator<Item = &'a mut AppearanceItem>, m: Affine) {
+    let transform = |p: &mut Paint| {
+        if let Paint::Pattern { xf, .. } = p {
+            *xf = m * *xf;
+        }
+    };
+    for it in items {
+        match it {
+            AppearanceItem::Fill(f) => transform(&mut f.paint),
+            AppearanceItem::Stroke(s) => {
+                transform(&mut s.paint);
+                s.plate_source.as_deref_mut().into_iter().for_each(transform);
+            }
+        }
+    }
+}
+
+// =====================================================================================
+// Repeat
+// =====================================================================================
+
+/// The arrangement of a Repeat object.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum RepeatKind {
+    /// Copies rotated around `center`; the source's centre is kept `radius` from it.
+    #[serde(rename_all = "camelCase")]
+    Radial {
+        instances: u32,
+        radius: f64,
+        center: Point,
+        #[serde(default)]
+        reverse_overlap: bool,
+        #[serde(default)]
+        start_angle: f64,
+        #[serde(default = "full_turn")]
+        end_angle: f64,
+    },
+    /// Copies on a grid (tile = source bounds + spacing), optionally brick/hex offset and with
+    /// alternate rows/columns flipped.
+    #[serde(rename_all = "camelCase")]
+    Grid {
+        h_spacing: f64,
+        v_spacing: f64,
+        #[serde(default = "three")]
+        rows: u32,
+        #[serde(default = "three")]
+        cols: u32,
+        #[serde(default)]
+        grid_type: TileType,
+        /// Flip alternate rows vertically.
+        #[serde(default)]
+        flip_rows: bool,
+        /// Flip alternate columns horizontally.
+        #[serde(default)]
+        flip_cols: bool,
+    },
+    /// The source plus its reflection across the axis through `center` at `angle` degrees
+    /// (90 = vertical axis).
+    Mirror { angle: f64, center: Point },
+    /// Copies of the source shapes on a grid that fills the last source node, the boundary
+    /// ([`crate::repeater`]). Box the options so they do not enlarge every document node.
+    Repeater(Box<RepeaterGrid>),
+}
+
+/// The same fields read through the streaming tagged-map reader. This lets the backdrop
+/// sample enforce its pixel limit before an oversized sequence has been buffered.
+#[derive(Deserialize)]
+#[serde(remote = "RepeatKind", rename_all = "camelCase")]
+enum RepeatKindDef {
+    #[serde(rename_all = "camelCase")]
+    Radial {
+        instances: u32,
+        radius: f64,
+        center: Point,
+        #[serde(default)]
+        reverse_overlap: bool,
+        #[serde(default)]
+        start_angle: f64,
+        #[serde(default = "full_turn")]
+        end_angle: f64,
+    },
+    #[serde(rename_all = "camelCase")]
+    Grid {
+        h_spacing: f64,
+        v_spacing: f64,
+        #[serde(default = "three")]
+        rows: u32,
+        #[serde(default = "three")]
+        cols: u32,
+        #[serde(default)]
+        grid_type: TileType,
+        #[serde(default)]
+        flip_rows: bool,
+        #[serde(default)]
+        flip_cols: bool,
+    },
+    Mirror {
+        angle: f64,
+        center: Point,
+    },
+    Repeater(Box<RepeaterGrid>),
+}
+
+impl crate::node::TaggedKind for RepeatKind {
+    fn read_kind<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        RepeatKindDef::deserialize(d)
+    }
+}
+
+impl<'de> Deserialize<'de> for RepeatKind {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        crate::node::deserialize_tagged_kind(d)
+    }
+}
+
+impl RepeatKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            RepeatKind::Radial { .. } => "Radial Repeat",
+            RepeatKind::Grid { .. } => "Grid Repeat",
+            RepeatKind::Mirror { .. } => "Mirror Repeat",
+            RepeatKind::Repeater(_) => "Repeater",
+        }
+    }
+    /// How many instances [`repeat_transforms`] makes (with its clamps). A Repeater's count
+    /// depends on its boundary: [`RepeatSpec::transforms`] lays it out.
+    pub(crate) fn count(&self) -> usize {
+        match self {
+            RepeatKind::Radial { instances, .. } => (*instances).clamp(1, 1000) as usize,
+            RepeatKind::Grid { rows, cols, .. } => (*rows).clamp(1, 500) as usize * (*cols).clamp(1, 500) as usize,
+            RepeatKind::Mirror { .. } => 2,
+            RepeatKind::Repeater(_) => crate::repeater::MAX_REPEATER_CELLS,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RepeatSpec {
+    pub kind: RepeatKind,
+    pub source: Vec<Arc<Node>>,
+}
+
+/// Most instances a Repeat makes in all, those of the Repeats nested in its source included: as
+/// many as one 500 × 500 grid, the budget [`PatternDef::offsets_covering`] also keeps.
+const MAX_REPEAT_INSTANCES: usize = 250_000;
+
+/// Most nodes and anchors a Repeat copies in all, those of the Repeats nested in its source and
+/// of the opacity masks in it included: each instance copies the whole source, so a large source
+/// keeps fewer instances than [`MAX_REPEAT_INSTANCES`] allows (a 500 × 500 grid of a shape of up
+/// to 39 anchors keeps them all).
+const MAX_REPEAT_COPIES: usize = 10_000_000;
+
+/// What the Repeats in some art make in all ([`NestedCount::nodes`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Cost {
+    /// Instances the Repeats make (0 when there are none).
+    instances: usize,
+    /// Nodes and path anchors drawn, each Repeat's source counted once per instance it keeps.
+    copies: usize,
+}
+
+impl Cost {
+    fn plus(self, o: Cost) -> Cost {
+        Cost { instances: self.instances.saturating_add(o.instances), copies: self.copies.saturating_add(o.copies) }
+    }
+}
+
+/// Counts the instances Repeats make, and the nodes they copy, in all, following symbol instances into their symbol's art
+/// in `doc`: each symbol's art is counted once, and a missing symbol, or an instance of a symbol
+/// inside its own art, counts as none.
+///
+/// Limitation: symbols that show each other (A's art holds an instance of B and B's holds one of
+/// A) are counted along the first path that reaches them. While A is counted, the instance of A
+/// in B's art counts as none, and B keeps that count; had B been counted first, A's count would
+/// include B's Repeats and B's would not. So within one count, what such symbols add can depend on
+/// which of them came first. A symbol whose art reaches no such loop always counts the same.
+struct NestedCount<'a> {
+    doc: Option<&'a Document>,
+    /// The counts made so far, by symbol name (`None` while that symbol's art is being counted).
+    symbols: RefCell<HashMap<String, Option<usize>>>,
+    /// Costs already measured in this immutable budget walk, by borrowed specification address.
+    repeat_costs: RefCell<HashMap<usize, Cost>>,
+    /// Source layout uses default symbol boxes, independently of document-aware copy costs.
+    geometry_counts: Option<Box<NestedCount<'a>>>,
+    /// Scalar layout measurements shared by bounds, frame measurement, and budget walks.
+    layouts: RefCell<HashMap<usize, Arc<RepeatLayout>>>,
+    /// Bounds of live art evaluated after moving it into a Warp's axes.
+    warp_bounds: RefCell<HashMap<WarpBoundsKey, Option<Rect>>>,
+    charge_layout: Option<&'a dyn Fn(u64) -> Option<()>>,
+}
+
+type WarpBoundsKey = (usize, [u64; 6]);
+
+impl<'a> NestedCount<'a> {
+    fn new(doc: Option<&'a Document>) -> Self {
+        Self::with_charge(doc, None)
+    }
+
+    fn with_charge(doc: Option<&'a Document>, charge_layout: Option<&'a dyn Fn(u64) -> Option<()>>) -> Self {
+        let geometry_counts = doc.map(|_| Box::new(Self::with_charge(None, charge_layout)));
+        Self {
+            doc,
+            symbols: RefCell::default(),
+            repeat_costs: RefCell::default(),
+            geometry_counts,
+            layouts: RefCell::default(),
+            warp_bounds: RefCell::default(),
+            charge_layout,
+        }
+    }
+
+    fn charge(&self, work: u64) -> Option<()> {
+        self.charge_layout.map_or(Some(()), |charge| charge(work))
+    }
+
+    fn geometry(&self) -> &Self {
+        self.geometry_counts.as_deref().unwrap_or(self)
+    }
+
+    fn warp_bounds(&self, n: &Node, to: Affine) -> Option<Rect> {
+        let key = (n as *const Node as usize, to.as_coeffs().map(f64::to_bits));
+        if let Some(bounds) = self.warp_bounds.borrow().get(&key).copied() {
+            return bounds;
+        }
+        let mut moved = n.clone();
+        moved.transform(to, true);
+        let bounds = moved.geometric_bounds();
+        self.warp_bounds.borrow_mut().insert(key, bounds);
+        bounds
+    }
+
+    /// Instances the Repeats in the art of symbol `name` make in all.
+    fn symbol(&self, name: &str) -> usize {
+        if let Some(known) = self.symbols.borrow().get(name) {
+            return known.unwrap_or(0);
+        }
+        let Some(sym) = self.doc.and_then(|d| d.symbols.iter().find(|s| s.name == name)) else { return 0 };
+        self.symbols.borrow_mut().insert(name.to_owned(), None);
+        let n = self.nodes(std::slice::from_ref(&sym.art)).instances;
+        self.symbols.borrow_mut().insert(name.to_owned(), Some(n));
+        n
+    }
+
+    /// What the Repeats in `nodes` make in all, in the art of their enabled opacity masks too
+    /// (drawn again with each copy of the object they mask).
+    fn nodes(&self, nodes: &[Arc<Node>]) -> Cost {
+        let mut sum = Cost::default();
+        for n in nodes {
+            let own = match (&n.kind, n.children()) {
+                (NodeKind::Repeat(r), _) => r.in_all(self),
+                (NodeKind::SymbolInstance { symbol, .. }, _) => Cost { instances: self.symbol(symbol), copies: 1 },
+                (NodeKind::Path { path, .. }, _) => Cost { instances: 0, copies: path.anchor_count().saturating_add(1) },
+                // A ruler guide draws nothing, so a repeat makes no copies of it.
+                (NodeKind::RulerGuide { .. }, _) => Cost::default(),
+                (_, Some(c)) => self.nodes(c).plus(Cost { instances: 0, copies: 1 }),
+                _ => Cost { instances: 0, copies: 1 },
+            };
+            sum = sum.plus(own);
+            if let Some(m) = n.extras().mask.as_ref().filter(|m| !m.disabled) {
+                sum = sum.plus(self.nodes(std::slice::from_ref(&m.art)));
+            }
+        }
+        sum
+    }
+}
+
+/// Reflection across the line through `c` with direction angle `deg`.
+pub fn reflect_about(c: Point, deg: f64) -> Affine {
+    let t = (2.0 * deg).to_radians();
+    let (s2, c2) = t.sin_cos();
+    Affine::translate(c.to_vec2()) * Affine::new([c2, s2, s2, -c2, 0.0, 0.0]) * Affine::translate(-c.to_vec2())
+}
+
+/// The minimum tile pitch of a Grid Repeat, in document units.
+pub(crate) const MIN_GRID_PITCH: f64 = 1e-3;
+
+/// Instance transforms of a repeat (source space → document), in paint order. Gives none for a
+/// Repeater, whose transforms come from [`RepeatSpec::transforms`].
+pub fn repeat_transforms(kind: &RepeatKind, source_bounds: Option<Rect>) -> Vec<Affine> {
+    repeat_transform_prefix(kind, source_bounds, kind.count())
+}
+
+fn repeat_transform_prefix(kind: &RepeatKind, source_bounds: Option<Rect>, kept: usize) -> Vec<Affine> {
+    let b = source_bounds.unwrap_or(Rect::new(0.0, 0.0, 1.0, 1.0));
+    match kind {
+        RepeatKind::Radial { instances, radius, center, reverse_overlap, start_angle, end_angle } => {
+            let n = (*instances).clamp(1, 1000);
+            let c0 = b.center();
+            let mut d = c0 - *center;
+            if d.hypot() < 1e-9 {
+                d = Vec2::new(0.0, -1.0);
+            }
+            let pre = Affine::translate(*center + d.normalize() * radius.max(0.0) - c0);
+            let sweep = end_angle - start_angle;
+            let full = (sweep.abs() - 360.0).abs() < 1e-9;
+            let step = if full || n == 1 { sweep / n as f64 } else { sweep / (n - 1) as f64 };
+            (0..n)
+                .take(kept)
+                .map(|k| {
+                    let index = if *reverse_overlap { n - 1 - k } else { k };
+                    let a = (start_angle + step * index as f64).to_radians();
+                    Affine::translate(center.to_vec2()) * Affine::rotate(a) * Affine::translate(-center.to_vec2()) * pre
+                })
+                .collect()
+        }
+        RepeatKind::Grid { h_spacing, v_spacing, rows, cols, grid_type, flip_rows, flip_cols } => {
+            let (w, h) = ((b.width() + h_spacing).max(MIN_GRID_PITCH), (b.height() + v_spacing).max(MIN_GRID_PITCH));
+            let cols = (*cols).clamp(1, 500) as usize;
+            let size = (*rows).clamp(1, 500) as usize * cols;
+            let c = b.center();
+            (0..size.min(kept))
+                .map(|index| {
+                    let (i, j) = ((index % cols) as i64, (index / cols) as i64);
+                    let o = tile_offset(*grid_type, w, h, i, j);
+                    let mut flip = Affine::IDENTITY;
+                    if *flip_cols && i % 2 == 1 {
+                        flip = reflect_about(c, 90.0) * flip;
+                    }
+                    if *flip_rows && j % 2 == 1 {
+                        flip = reflect_about(c, 0.0) * flip;
+                    }
+                    Affine::translate(o) * flip
+                })
+                .collect()
+        }
+        RepeatKind::Mirror { angle, center } => [Affine::IDENTITY, reflect_about(*center, *angle)].into_iter().take(kept).collect(),
+        // A Repeater's copies depend on its boundary: [`RepeatSpec::transforms`] lays them out.
+        RepeatKind::Repeater(_) => vec![],
+    }
+}
+
+struct RepeatLayout {
+    /// Placement count before copy-cost limits; document-aware costs can allow more copies.
+    placement_count: usize,
+    bounds: Option<Rect>,
+    /// An enclosing Repeater needs an estimate if any part of its source layout was interrupted.
+    interrupted: bool,
+    /// Bounds along this Repeat's grid axes, retained for an enclosing grid's frame.
+    frame_bounds: Option<Rect>,
+    frame_to_doc: Affine,
+}
+
+fn resets_envelope_frame(content: &[Arc<Node>], transform: Affine) -> bool {
+    content.iter().any(|child| {
+        if let NodeKind::Envelope { frame, .. } = &child.kind {
+            let moved = transform * **frame;
+            if crate::live::envelope_frame(moved) != moved {
+                return true;
+            }
+        }
+        child.children().is_some_and(|children| resets_envelope_frame(children, transform))
+    })
+}
+
+/// Share nested layout measurements across source bounds and copy budgeting. Sets
+/// `interrupted` when a nested layout or the shared measurement allowance stopped early; the
+/// bounds returned at the document's own axes are then the nested layouts' estimates.
+fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_type: Option<bool>, interrupted: &Cell<bool>) -> Option<Rect> {
+    match &n.kind {
+        // The Warp measures moving art into its axes before evaluating live layouts. In
+        // particular a Grid Repeat still lays out along those axes after its source is rotated.
+        NodeKind::Repeat(_) | NodeKind::Blend { .. } | NodeKind::Intertwine { .. } | NodeKind::Envelope { .. }
+            if blank_type.is_some() && m != Affine::IDENTITY =>
+        {
+            count.warp_bounds(n, m)
+        }
+        NodeKind::Repeat(r) if m != Affine::IDENTITY && matches!(&r.kind, RepeatKind::Repeater(g) if g.clipped) => {
+            let layout = r.measured_layout(count);
+            if layout.interrupted {
+                interrupted.set(true);
+                return None;
+            }
+            layout.bounds?;
+            let boundary = r.boundary()?;
+            if count.charge(crate::symbols::geometric_measurement_cost(boundary, true)).is_none() {
+                interrupted.set(true);
+                return None;
+            }
+            let (mut path, ..) = crate::blend::node_path(boundary)?;
+            path.transform(m);
+            path.bounds()
+        }
+        NodeKind::Repeat(r) => {
+            let layout = r.measured_layout(count);
+            if layout.interrupted {
+                interrupted.set(true);
+            }
+            if m == Affine::IDENTITY {
+                layout.bounds
+            } else {
+                // Reuse the grid-frame box instead of laying out a transformed clone.
+                layout.frame_bounds.filter(|_| !layout.interrupted).map(|b| (m * layout.frame_to_doc).transform_rect_bbox(b))
+            }
+        }
+        NodeKind::Envelope { content, kind, .. }
+            if m != Affine::IDENTITY && matches!(&**kind, crate::live::EnvelopeKind::Warp { .. }) && resets_envelope_frame(content, m) =>
+        {
+            // Measuring original art in transformed axes misses normalized descendant frames.
+            count.warp_bounds(n, m)
+        }
+        NodeKind::Envelope { content, kind, frame, options, .. } => {
+            crate::live::envelope_bounds_with(content, kind, **frame, *options, m, |content, to| {
+                let pass = |blank| {
+                    content.iter().fold(None, |acc, n| craft_geom::union_opt(acc, measured_node_bounds(n, to, count, Some(blank), interrupted)))
+                };
+                pass(false).or_else(|| pass(true))
+            })
+        }
+        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
+            if children.first().is_some_and(|c| !c.extras().clip_intersect) =>
+        {
+            measured_node_bounds(children.first()?, m, count, blank_type, interrupted)
+        }
+        NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } | NodeKind::Compound { .. } => n
+            .editing_children()
+            .iter()
+            .filter(|c| c.visible || !n.is_layer())
+            .fold(None, |acc, c| craft_geom::union_opt(acc, measured_node_bounds(c, m, count, blank_type, interrupted))),
+        NodeKind::Intertwine { children } => {
+            children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, measured_node_bounds(c, m, count, None, interrupted)))
+        }
+        NodeKind::Blend { children, spec } => {
+            let children = children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, measured_node_bounds(c, m, count, None, interrupted)));
+            let spine = spec.spine.as_ref().and_then(|s| {
+                let mut s = s.clone();
+                s.transform(m);
+                s.bounds()
+            });
+            craft_geom::union_opt(children, spine)
+        }
+        _ => {
+            if let Some(blank) = blank_type {
+                return crate::live::envelope_content_geometry(n, m, blank);
+            }
+            if m == Affine::IDENTITY {
+                return n.geometric_bounds();
+            }
+            let mut c = (**n).clone();
+            c.transform(m, false);
+            c.geometric_bounds()
+        }
+    }
+}
+
+/// Retained placements (transforms, or instances that also carry sampled colors), with the
+/// layout's count before the copy limit.
+struct RepeatPlacements<T = Affine> {
+    kept: Vec<T>,
+    generated: usize,
+    /// Source measured along a Repeater's grid axes during layout.
+    grid_source: Option<Rect>,
+}
+
+impl<T> Default for RepeatPlacements<T> {
+    fn default() -> Self {
+        Self { kept: Vec::new(), generated: 0, grid_source: None }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static GENERATED_PLACEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl RepeatSpec {
+    /// The art each instance copies: the whole source, except a Repeater's boundary.
+    pub fn repeated(&self) -> &[Arc<Node>] {
+        match self.kind {
+            RepeatKind::Repeater(_) => &self.source[..self.source.len().saturating_sub(1)],
+            _ => &self.source,
+        }
+    }
+    /// A Repeater's boundary, its last source node; none for the other kinds.
+    pub fn boundary(&self) -> Option<&Arc<Node>> {
+        if matches!(self.kind, RepeatKind::Repeater(_)) { self.source.last() } else { None }
+    }
+    pub fn source_bounds(&self) -> Option<Rect> {
+        self.budget_source_bounds(&NestedCount::new(None)).0
+    }
+    /// Where the instances go, counting toward the budget the Repeats in the art of the symbols
+    /// of `doc` that instances in the source show (none without a document).
+    pub fn transforms(&self, doc: Option<&Document>) -> Vec<Affine> {
+        let count = NestedCount::new(doc);
+        let (bounds, interrupted) = self.budget_source_bounds(count.geometry());
+        self.laid_out_in(bounds, interrupted, count.geometry(), self.kept(count.nodes(self.repeated()))).unwrap_or_default().kept
+    }
+
+    /// A Repeater's grid frame: grid coordinates, with the center cell at the origin, to the
+    /// document ([`crate::repeater::grid_frame`]). None for the other kinds, and for a boundary
+    /// that is not a path or compound path or has no area.
+    pub fn repeater_frame(&self) -> Option<Affine> {
+        let RepeatKind::Repeater(grid) = &self.kind else { return None };
+        let (path, rule, _) = crate::blend::node_path(self.boundary()?)?;
+        crate::repeater::grid_frame(grid, &path.to_bezpath(), rule).map(|(frame, _)| frame)
+    }
+    /// Source geometry measured along the grid axes. Clipped nested Repeaters use their
+    /// boundary geometry directly, avoiding a second bounding box around document bounds.
+    fn repeater_source(&self, grid: &RepeaterGrid, bounds: Option<Rect>) -> Option<Rect> {
+        self.source_in_frame(grid, bounds, &NestedCount::new(None)).ok().flatten()
+    }
+    /// An interrupted walk returns an error even if some source art contributed bounds.
+    fn source_in_frame(&self, grid: &RepeaterGrid, bounds: Option<Rect>, count: &NestedCount) -> Result<Option<Rect>, ()> {
+        let m = grid.source_frame();
+        if bounds.is_none() || m == Affine::IDENTITY {
+            return Ok(bounds);
+        }
+        let interrupted = Cell::new(false);
+        self.repeated().iter().try_fold(None, |acc, n| {
+            let bounds = measured_node_bounds(n, m, count, None, &interrupted);
+            if interrupted.get() { Err(()) } else { Ok(craft_geom::union_opt(acc, bounds)) }
+        })
+    }
+    /// Source bounds for a budget walk, using cached nested layouts and their estimates.
+    /// Carry any interruption alongside the bounds, even when other source art contributes a box.
+    fn budget_source_bounds(&self, count: &NestedCount) -> (Option<Rect>, bool) {
+        let interrupted = Cell::new(false);
+        let bounds = self
+            .repeated()
+            .iter()
+            .fold(None, |acc, n| craft_geom::union_opt(acc, measured_node_bounds(n, Affine::IDENTITY, count, None, &interrupted)));
+        (bounds, interrupted.get())
+    }
+    /// Whether the source, boundary, and options produce finite copy transforms within the work limit.
+    pub fn repeater_fit_valid(&self) -> bool {
+        let RepeatKind::Repeater(grid) = &self.kind else { return true };
+        let Some(source) = self.repeater_source(grid, self.source_bounds()) else { return false };
+        let Some((path, rule, _)) = self.boundary().and_then(|n| crate::blend::node_path(n)) else { return false };
+        crate::repeater::checked_repeater_transforms(grid, source, &path.to_bezpath(), rule).is_some()
+    }
+    /// The transforms the options make for a source measuring `bounds`, before the budget. A
+    /// Repeater measures its shapes in its grid's frame instead.
+    #[cfg(test)]
+    fn laid_out(&self, bounds: Option<Rect>) -> Vec<Affine> {
+        self.laid_out_in(bounds, false, &NestedCount::new(None), self.kind.count()).unwrap_or_default().kept
+    }
+
+    /// Retained placements and the layout count before the copy limit. An interrupted
+    /// measurement has no placement vector, even when it has enough information for a readout.
+    fn laid_out_in(&self, bounds: Option<Rect>, source_interrupted: bool, count: &NestedCount, kept: usize) -> Option<RepeatPlacements> {
+        let RepeatPlacements { kept, generated, grid_source } = self.placed_in(bounds, source_interrupted, count, kept)?;
+        Some(RepeatPlacements { kept: kept.into_iter().map(|instance| instance.transform).collect(), generated, grid_source })
+    }
+
+    /// [`Self::laid_out_in`] with each copy's sampled color.
+    fn placed_in(
+        &self,
+        bounds: Option<Rect>,
+        source_interrupted: bool,
+        count: &NestedCount,
+        kept: usize,
+    ) -> Option<RepeatPlacements<RepeatInstance>> {
+        match &self.kind {
+            RepeatKind::Repeater(grid) => {
+                #[cfg(test)]
+                tests::SOURCE_LAYOUTS.with(|n| n.set(n.get() + 1));
+                let Some(boundary) = self.boundary().filter(|n| grid.valid() && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }))
+                else {
+                    return Some(RepeatPlacements::default());
+                };
+                if source_interrupted {
+                    return None;
+                }
+                if bounds.is_none() {
+                    return Some(RepeatPlacements::default());
+                }
+                let source = self.source_in_frame(grid, bounds, count).ok()?;
+                let Some(b) = source.filter(|b| crate::repeater::fit_scale(grid, *b).is_some()) else {
+                    return Some(RepeatPlacements::default());
+                };
+                count.charge(crate::symbols::geometric_measurement_cost(boundary, true))?;
+                let Some((path, rule, _)) = crate::blend::node_path(boundary) else { return Some(RepeatPlacements::default()) };
+                let Some(mut placements) = crate::repeater::measured_repeater_instances(grid, b, &path.to_bezpath(), rule, count.charge_layout)
+                else {
+                    return count.charge(0).map(|()| RepeatPlacements::default());
+                };
+                let generated = placements.len();
+                let _ = count.charge(generated as u64);
+                placements.truncate(kept);
+                Some(RepeatPlacements { kept: placements, generated, grid_source: Some(b) })
+            }
+            kind => {
+                let total = kind.count();
+                let _ = count.charge(total.min(kept) as u64);
+                let copies = repeat_transform_prefix(kind, bounds, kept);
+                #[cfg(test)]
+                GENERATED_PLACEMENTS.with(|n| n.set(n.get() + copies.len()));
+                let kept = copies.into_iter().map(|transform| RepeatInstance { transform, color: None }).collect();
+                Some(RepeatPlacements { kept, generated: total, grid_source: None })
+            }
+        }
+    }
+
+    /// [`Self::transforms`] with the source's bounds (as [`Self::source_bounds`] measures them)
+    /// already at hand: measuring them again, at every level of nested Repeats, doubles the work.
+    fn transforms_from(&self, doc: Option<&Document>, bounds: Option<Rect>) -> Vec<Affine> {
+        self.instances_from(doc, bounds).into_iter().map(|instance| instance.transform).collect()
+    }
+
+    fn instances_from(&self, doc: Option<&Document>, bounds: Option<Rect>) -> Vec<RepeatInstance> {
+        let count = NestedCount::new(doc);
+        // Each instance draws the Repeats in the source again, so nested ones multiply (a 500 × 500
+        // grid of one is 62.5 billion instances): keep the first that fit the budget.
+        self.placed_in(bounds, false, count.geometry(), self.kept(count.nodes(self.repeated()))).unwrap_or_default().kept
+    }
+
+    /// The instances [`Self::transforms`] places for `doc`, each with its sampled color.
+    fn placed_instances(&self, doc: Option<&Document>) -> Vec<RepeatInstance> {
+        let count = NestedCount::new(doc);
+        let (bounds, interrupted) = self.budget_source_bounds(count.geometry());
+        self.placed_in(bounds, interrupted, count.geometry(), self.kept(count.nodes(self.repeated()))).unwrap_or_default().kept
+    }
+    /// How many instances the options budget. Repeater sources must have size; eligibility
+    /// reuses nested costs collected in the same geometry budget walk.
+    #[cfg(test)]
+    fn count(&self) -> usize {
+        self.count_from(&NestedCount::new(None))
+    }
+    fn count_from(&self, count: &NestedCount) -> usize {
+        match &self.kind {
+            RepeatKind::Repeater(_) => {
+                #[cfg(test)]
+                tests::BUDGET_LAYOUTS.with(|n| n.set(n.get() + 1));
+                self.measured_layout(count.geometry()).placement_count
+            }
+            _ => self.kind.count(),
+        }
+    }
+    /// How many of its instances this Repeat keeps when its source costs `nested`, plus one
+    /// group per instance: as many as fit
+    /// in [`MAX_REPEAT_INSTANCES`] and [`MAX_REPEAT_COPIES`], at least one (a Repeater keeps none
+    /// when its options make none).
+    fn kept(&self, nested: Cost) -> usize {
+        let floor = usize::from(!matches!(self.kind, RepeatKind::Repeater(_)));
+        self.kind.count().min(MAX_REPEAT_INSTANCES / nested.instances.max(1)).min(MAX_REPEAT_COPIES / nested.copies.saturating_add(1)).max(floor)
+    }
+    /// How many instances this Repeat draws ([`Self::transforms`] for `doc`): as many as its
+    /// options make, fewer when the Repeats in its source would take it past
+    /// [`MAX_REPEAT_INSTANCES`], or the copies of its source past [`MAX_REPEAT_COPIES`].
+    pub fn instances(&self, doc: Option<&Document>) -> usize {
+        match self.kind {
+            RepeatKind::Repeater(_) => {
+                let count = NestedCount::new(doc);
+                self.measured_layout(count.geometry()).placement_count.min(self.kept(count.nodes(self.repeated())))
+            }
+            _ => self.kept(NestedCount::new(doc).nodes(self.repeated())).min(self.kind.count()),
+        }
+    }
+
+    /// Instances made and nodes copied in all, those of the Repeats nested in the source included.
+    fn in_all(&self, count: &NestedCount) -> Cost {
+        let key = self as *const Self as usize;
+        if let Some(cost) = count.repeat_costs.borrow().get(&key).copied() {
+            return cost;
+        }
+        let nested = count.nodes(self.repeated());
+        let kept = self.kept(nested).min(self.count_from(count));
+        let mut cost = Cost {
+            instances: kept.saturating_mul(nested.instances.max(1)),
+            copies: kept.saturating_mul(nested.copies.saturating_add(1)).saturating_add(1),
+        };
+        if kept > 0
+            && matches!(&self.kind, RepeatKind::Repeater(g) if g.clipped)
+            && let Some(boundary) = self.boundary()
+        {
+            cost = cost.plus(count.nodes(std::slice::from_ref(boundary))).plus(Cost { instances: 0, copies: 1 });
+        }
+        count.repeat_costs.borrow_mut().insert(key, cost);
+        cost
+    }
+    /// One copy of the repeated art placed by `m` (ids 0).
+    fn copy(&self, instance: RepeatInstance) -> Node {
+        #[cfg(test)]
+        tests::COPIES_MADE.with(|n| n.set(n.get() + 1));
+        let paint = instance.color.map(|rgb| {
+            let rgb = rgb.map(|value| f32::from(value) / 255.0);
+            let lab = vectorcraft_color::cms::lab::srgb_to_lab(rgb);
+            Paint::solid(Color::lab(lab.l, lab.a, lab.b))
+        });
+        let children = self
+            .repeated()
+            .iter()
+            .map(|s| {
+                let mut n = (**s).clone();
+                place_art(&mut n, instance.transform, false);
+                if let Some(paint) = &paint {
+                    color_repeat_copy(&mut n, paint);
+                }
+                zero_ids(&mut n);
+                Arc::new(n)
+            })
+            .collect();
+        Node::group(NodeId(0), children)
+    }
+    /// Evaluated instances: one group of the (transformed) source per instance (ids 0), as many
+    /// as [`Self::transforms`] keeps for `doc`. A clipped Repeater gives one clip group instead:
+    /// its boundary, unpainted, clipping the copies.
+    pub fn expand(&self, doc: Option<&Document>) -> Vec<Node> {
+        self.expand_with(doc, |_| true).unwrap_or_default()
+    }
+
+    /// The same expansion, reserving the cost of its output before cloning any source art.
+    pub(crate) fn expand_bounded(&self, doc: Option<&Document>, reserve: impl FnOnce(usize) -> bool) -> Option<Vec<Node>> {
+        self.expand_with(doc, |instances| {
+            if instances == 0 {
+                return true;
+            }
+            let per_copy = self.repeated().iter().fold(1usize, |count, node| count.saturating_add(node.count_with_masks()));
+            let clipping = match (&self.kind, self.boundary()) {
+                (RepeatKind::Repeater(g), Some(b)) if g.clipped => b.count_with_masks().saturating_add(1),
+                _ => 0,
+            };
+            reserve(instances.saturating_mul(per_copy).saturating_add(clipping))
+        })
+    }
+
+    fn expand_with(&self, doc: Option<&Document>, fits: impl FnOnce(usize) -> bool) -> Option<Vec<Node>> {
+        let instances = self.placed_instances(doc);
+        if !fits(instances.len()) {
+            return None;
+        }
+        let copies: Vec<Node> = instances.into_iter().map(|instance| self.copy(instance)).collect();
+        Some(match (&self.kind, self.boundary()) {
+            (RepeatKind::Repeater(g), Some(b)) if g.clipped && !copies.is_empty() => {
+                let mut clip = (**b).clone();
+                zero_ids(&mut clip);
+                clip.appearance = crate::Appearance::basic(Paint::None, Paint::None, 0.0).into();
+                if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+                    *clipping = true;
+                }
+                let children = std::iter::once(clip).chain(copies).map(Arc::new).collect();
+                vec![Node::new(NodeId(0), NodeKind::Group { children, clip: true })]
+            }
+            _ => copies,
+        })
+    }
+    /// Geometric bounds of all instances ([`Self::transforms`] for `doc`).
+    pub fn bounds(&self, doc: Option<&Document>) -> Option<Rect> {
+        if doc.is_none() { self.measured_layout(&NestedCount::new(None)).bounds } else { self.copies_bounds(self.source_bounds()?, doc) }
+    }
+    /// The bounds of all instances of a source measuring `source`, each placed by its transform
+    /// ([`Self::transforms`] for `doc`). A clipped Repeater with at least one copy measures as
+    /// its boundary's geometric bounds, matching its expanded clip group; without copies, `None`.
+    pub(crate) fn copies_bounds(&self, source: Rect, doc: Option<&Document>) -> Option<Rect> {
+        // Without a document the source's bounds are the ones `source` is: not measured twice.
+        let transforms = if doc.is_none() { self.transforms_from(None, Some(source)) } else { self.transforms(doc) };
+        self.placed_boxes(source, &transforms)
+    }
+
+    fn placed_boxes(&self, source: Rect, transforms: &[Affine]) -> Option<Rect> {
+        if let (RepeatKind::Repeater(g), Some(boundary)) = (&self.kind, self.boundary())
+            && g.clipped
+        {
+            return (!transforms.is_empty()).then(|| boundary.geometric_bounds()).flatten();
+        }
+        transforms.iter().map(|m| m.transform_rect_bbox(source)).reduce(|a, b| a.union(b))
+    }
+    /// Measure copies in a rotated frame after laying them out in document space.
+    pub(crate) fn bounds_in_frame(&self, symbols: &crate::SymbolBoxes, to_frame: Affine, visual: bool) -> Option<Rect> {
+        // Charge nested source layouts as well as the root. Keep an interrupted source's estimate
+        // so that a Grid, Radial or Mirror can still lay out a readout without measuring it again.
+        let charge = |work| symbols.charge_repeat_measurement(work);
+        let count = NestedCount::with_charge(Some(symbols.document()), symbols.measures_exact_geometry().then_some(&charge));
+        let (source, interrupted) = self.budget_source_bounds(count.geometry());
+        let outset = || if visual { crate::live::max_outset(self.repeated(), Some(symbols)) } else { 0.0 };
+        let estimate = |transforms: &[Affine]| {
+            let source = if interrupted {
+                source
+            } else {
+                symbols.quickly(|| self.repeated().iter().filter_map(|n| n.geometric_bounds_with(symbols)).reduce(|a, b| a.union(b)))
+            }?;
+            let pad = outset();
+            self.placed_boxes(source, transforms).map(|b| to_frame.transform_rect_bbox(b).inflate(pad, pad))
+        };
+        let kept = self.kept(count.nodes(self.repeated()));
+        let Some(RepeatPlacements { kept: transforms, .. }) = self.laid_out_in(source, interrupted, count.geometry(), kept) else {
+            return self.interrupted_repeater_bounds(to_frame, outset);
+        };
+        if transforms.is_empty() {
+            return None;
+        }
+        if symbols.geometric_work_limit_hit() {
+            return estimate(&transforms);
+        }
+        if let (RepeatKind::Repeater(grid), Some(boundary)) = (&self.kind, self.boundary())
+            && grid.clipped
+        {
+            return boundary.bounds_in_frame(symbols, to_frame, false);
+        }
+        let source_work = self
+            .repeated()
+            .iter()
+            .fold(0_u64, |work, node| work.saturating_add(crate::symbols::geometric_measurement_cost(node, symbols.measures_exact_geometry())));
+        // Grid offsets commonly differ only by translation. Measure each distinct linear copy once.
+        let mut measured = HashMap::new();
+        let mut bounds = None;
+        for xf in &transforms {
+            let [a, b, c, d, x, y] = xf.as_coeffs();
+            let linear = [a, b, c, d];
+            let copy = measured.entry(linear.map(f64::to_bits)).or_insert_with(|| {
+                symbols.charge_repeat_measurement(source_work)?;
+                if linear == [1.0, 0.0, 0.0, 1.0] {
+                    self.repeated().iter().filter_map(|n| n.bounds_in_frame(symbols, to_frame, visual)).reduce(|a, b| a.union(b))
+                } else {
+                    let placed = self.copy(RepeatInstance { transform: Affine::new([a, b, c, d, 0.0, 0.0]), color: None });
+                    placed.bounds_in_frame(symbols, to_frame, visual)
+                }
+            });
+            if symbols.geometric_work_limit_hit() {
+                return estimate(&transforms);
+            }
+            let offset = to_frame * Point::new(x, y) - to_frame * Point::ZERO;
+            bounds = craft_geom::union_opt(bounds, copy.map(|b| b + offset));
+        }
+        bounds
+    }
+
+    /// Enclose possible copies without restarting a boundary scan. Unclipped cell centers lie
+    /// inside the boundary and their fitted artwork can extend by half a cell diagonal.
+    fn interrupted_repeater_bounds(&self, to_frame: Affine, outset: impl FnOnce() -> f64) -> Option<Rect> {
+        let RepeatKind::Repeater(grid) = &self.kind else { return None };
+        let bounds = self.boundary()?.geometric_bounds()?;
+        let pad = if grid.clipped { 0.0 } else { grid.extent_w.hypot(grid.extent_h) * (grid.content / 200.0) + outset() };
+        let estimate = to_frame.transform_rect_bbox(bounds.inflate(pad, pad));
+        estimate.is_finite().then_some(estimate)
+    }
+
+    /// Measure each immutable nested source once. The same walk supplies geometry to frame
+    /// measurement and copy budgets, including cached empty and invalid layouts.
+    fn measured_layout(&self, count: &NestedCount) -> Arc<RepeatLayout> {
+        let key = self as *const Self as usize;
+        if let Some(layout) = count.layouts.borrow().get(&key) {
+            return layout.clone();
+        }
+        let (source, source_interrupted) = self.budget_source_bounds(count);
+        let placements = self.laid_out_in(source, source_interrupted, count, self.kept(count.nodes(self.repeated())));
+        let refused = placements.is_none();
+        let interrupted = refused || (source_interrupted && !matches!(self.kind, RepeatKind::Repeater(_)));
+        let RepeatPlacements { kept: transforms, generated: placement_count, grid_source } = placements.unwrap_or_default();
+        let bounds = if refused {
+            self.interrupted_repeater_bounds(Affine::IDENTITY, || 0.0)
+        } else {
+            source.and_then(|source| self.placed_boxes(source, &transforms))
+        };
+        let (frame_bounds, frame_to_doc) = match &self.kind {
+            RepeatKind::Repeater(grid) if !grid.clipped && !transforms.is_empty() => {
+                let frame = grid.source_frame();
+                let bounds = grid_source.and_then(|source| {
+                    transforms
+                        .iter()
+                        .fold(None, |acc, m| craft_geom::union_opt(acc, Some((frame * *m * frame.inverse()).transform_rect_bbox(source))))
+                });
+                (bounds, frame.inverse())
+            }
+            _ => (bounds, Affine::IDENTITY),
+        };
+        let layout = Arc::new(RepeatLayout { placement_count, bounds, interrupted, frame_bounds, frame_to_doc });
+        count.layouts.borrow_mut().insert(key, layout.clone());
+        layout
+    }
+    /// Apply a document transform (source + arrangement parameters).
+    pub fn transform(&mut self, a: Affine, scaling: impl Into<crate::node::Scaling>) {
+        let scaling = scaling.into();
+        for c in self.source.iter_mut() {
+            Arc::make_mut(c).transform(a, scaling);
+        }
+        let s = a.determinant().abs().sqrt();
+        match &mut self.kind {
+            RepeatKind::Radial { radius, center, .. } => {
+                *center = a * *center;
+                *radius *= s;
+            }
+            RepeatKind::Grid { h_spacing, v_spacing, .. } => {
+                *h_spacing *= s;
+                *v_spacing *= s;
+            }
+            RepeatKind::Mirror { angle, center } => {
+                *center = a * *center;
+                let d = a * Point::new(angle.to_radians().cos(), angle.to_radians().sin()) - a * Point::ZERO;
+                *angle = d.y.atan2(d.x).to_degrees();
+            }
+            RepeatKind::Repeater(g) => g.transform(a),
+        }
+    }
+    /// A Repeater of `shapes` filling `boundary`, with [`RepeaterGrid::for_source`]'s options.
+    pub fn repeater(shapes: Vec<Arc<Node>>, boundary: Arc<Node>) -> Self {
+        let b = crate::live::nodes_bounds(&shapes).unwrap_or(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut source = shapes;
+        source.push(boundary);
+        Self { kind: RepeatKind::Repeater(Box::new(RepeaterGrid::for_source(b))), source }
+    }
+    /// Default radial repeat around the source (centre below it, radius = its height × 1.2).
+    pub fn radial(source: Vec<Arc<Node>>, instances: u32, radius: Option<f64>) -> Self {
+        let b = crate::live::nodes_bounds(&source).unwrap_or(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let r = radius.unwrap_or((b.height().max(b.width()) * 1.2).max(10.0));
+        let center = b.center() + Vec2::new(0.0, r);
+        Self { kind: RepeatKind::Radial { instances, radius: r, center, reverse_overlap: false, start_angle: 0.0, end_angle: 360.0 }, source }
+    }
+    pub fn grid(source: Vec<Arc<Node>>, h_spacing: f64, v_spacing: f64) -> Self {
+        Self {
+            kind: RepeatKind::Grid { h_spacing, v_spacing, rows: 3, cols: 3, grid_type: TileType::Grid, flip_rows: false, flip_cols: false },
+            source,
+        }
+    }
+    /// Mirror across an axis at `angle` through a point `offset` beyond the source's right edge
+    /// (vertical axis) or below it (other angles pass through the right-edge midpoint).
+    pub fn mirror(source: Vec<Arc<Node>>, angle: f64, offset: f64) -> Self {
+        let b = crate::live::nodes_bounds(&source).unwrap_or(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let center = Point::new(b.x1 + offset, b.center().y);
+        Self { kind: RepeatKind::Mirror { angle, center }, source }
+    }
+}
+
+/// Is this a Repeat object?
+pub fn is_repeat(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Repeat(_))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn transform_review_nested_grid_measurement_generates_only_retained_placements() {
+        let d = Document::new(200.0, 200.0);
+        let mut tile =
+            Arc::new(Node::path(crate::NodeId(99), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), crate::Appearance::default_art()));
+        for id in 1..=4 {
+            let mut repeat = RepeatSpec::grid(vec![tile], 5.0, 5.0);
+            let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("expected a grid") };
+            (*rows, *cols) = (500, 500);
+            tile = Arc::new(Node::new(crate::NodeId(id), NodeKind::Repeat(repeat)));
+        }
+        let frame = Affine::rotate(0.3);
+        let symbols = d.symbol_boxes().with_exact_geometry();
+        GENERATED_PLACEMENTS.with(|n| n.set(0));
+        let bounds = tile.bounds_in_frame(&symbols, frame, false).unwrap();
+        assert!(!symbols.geometric_work_limit_hit());
+        assert!(!bounds.is_zero_area());
+        let generated = GENERATED_PLACEMENTS.with(|n| n.get());
+        assert!(generated < 5 * MAX_REPEAT_INSTANCES, "generated {generated} placements");
+
+        let limited = d.symbol_boxes().with_exact_geometry();
+        // The outer grid retains one placement. The nested source still has to lay out its tiles.
+        limited.charge_repeat_measurement(crate::MAX_SYMBOL_NODES - 10).unwrap();
+        let estimate = tile.bounds_in_frame(&limited, frame, false).unwrap();
+        assert!(limited.geometric_work_limit_hit());
+        let padded = estimate.inflate(1e-6, 1e-6);
+        assert_eq!(padded.union(bounds), padded);
+    }
+
+    use super::*;
+    use crate::Appearance;
+    use craft_geom::shapes;
+
+    thread_local! {
+        pub(super) static COPIES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static SOURCE_LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static BUDGET_LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn sq(x: f64, y: f64, s: f64) -> Arc<Node> {
+        Arc::new(Node::path(NodeId(1), shapes::rectangle(Rect::new(x, y, x + s, y + s)), Appearance::default()))
+    }
+
+    fn close(a: Vec2, b: Vec2) -> bool {
+        (a - b).hypot() < 1e-9
+    }
+
+    #[test]
+    fn review_color_leaves_nested_boundary_unchanged() {
+        let mut spec = repeater(false);
+        Arc::make_mut(&mut spec.source[0]).appearance = Appearance::default_art().into();
+        let before = spec.boundary().unwrap().clone();
+        let mut n = Node::new(NodeId(99), NodeKind::Repeat(spec.clone()));
+        let color = Paint::solid(crate::color::Color::rgb(1.0, 0.0, 0.0));
+        color_repeat_copy(&mut n, &color);
+        let NodeKind::Repeat(r) = &n.kind else { panic!("repeat") };
+        assert_eq!(r.boundary().unwrap(), &before);
+        assert_eq!(r.repeated()[0].appearance.fill_paint(), color);
+        spec = r.clone();
+        assert!(!spec.expand(None).is_empty());
+    }
+
+    #[test]
+    fn review_print_budget_refuses_repeat_before_copying() {
+        let mask = || Box::new(crate::node::OpacityMask::new((*sq(0.0, 0.0, 10.0)).clone(), true));
+        let mut spec = repeater(true);
+        Arc::make_mut(&mut spec.source[0]).extras_mut().mask = Some(mask());
+        let mut repeated = Node::new(NodeId(20), NodeKind::Repeat(spec));
+        repeated.extras_mut().mask = Some(mask());
+        let repeated = Arc::new(repeated);
+        let envelope = Node::new(
+            NodeId(21),
+            NodeKind::Envelope {
+                content: vec![Arc::clone(&repeated)],
+                kind: Box::new(crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 30.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(Affine::IDENTITY),
+                options: Default::default(),
+                fidelity: 50.0,
+                editing: false,
+            },
+        );
+        for live in [repeated.as_ref(), &envelope] {
+            let expected = crate::live::expanded_group_hooks(live, Default::default());
+            let need = expected.count_with_masks();
+            COPIES_MADE.with(|n| n.set(0));
+            assert!(crate::live::expanded_group_bounded(live, Default::default(), need - 1).is_none());
+            COPIES_MADE.with(|n| assert_eq!(n.get(), 0, "refusing a layout must precede copying"));
+
+            let (placed, used) = crate::live::expanded_group_bounded(live, Default::default(), need).unwrap();
+            assert_eq!(placed, expected);
+            assert_eq!(used, need);
+        }
+    }
+
+    #[test]
+    fn review_transformed_clipped_repeater_bounds_include_lone_anchors() {
+        let mut r = repeater(true);
+        let boundary = Arc::make_mut(r.source.last_mut().unwrap());
+        let NodeKind::Path { path, .. } = &mut boundary.kind else { panic!("boundary path") };
+        let anchor = Point::new(200.0, 200.0);
+        path.subpaths.push(craft_geom::SubPath::polyline(&[anchor], false));
+        let n = Arc::new(Node::new(NodeId(20), NodeKind::Repeat(r)));
+        let to = Affine::rotate(0.3);
+        let actual = measured_node_bounds(&n, to, &NestedCount::new(None), None, &Cell::new(false)).unwrap();
+        let point = to * anchor;
+        assert!(actual.x1 >= point.x && actual.y1 >= point.y, "{actual:?} excludes {point:?}");
+    }
+
+    #[test]
+    fn review_warp_wrappers_share_layout_measurements() {
+        let mut source = sq(0.0, 0.0, 10.0);
+        for depth in 1..=5 {
+            let r = RepeatSpec::repeater(vec![source], sq(0.0, 0.0, 20.0));
+            let inner = Arc::new(Node::new(NodeId(20), NodeKind::Repeat(r.clone())));
+            source = Arc::new(Node::new(
+                NodeId(21),
+                NodeKind::Envelope {
+                    content: vec![inner],
+                    kind: Box::new(crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 0.2, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                    frame: Box::new(Affine::IDENTITY),
+                    options: Default::default(),
+                    fidelity: 1.0,
+                    editing: false,
+                },
+            ));
+            let outer = RepeatSpec::repeater(vec![source.clone()], sq(0.0, 0.0, 50.0));
+            SOURCE_LAYOUTS.with(|n| n.set(0));
+            assert!(outer.bounds(None).is_some());
+            SOURCE_LAYOUTS.with(|n| assert_eq!(n.get(), depth + 1, "one measurement per layout at depth {depth}"));
+        }
+    }
+
+    #[test]
+    fn review_rotated_warp_measures_grid_in_warp_axes() {
+        for angle in [0.0, std::f64::consts::FRAC_PI_2] {
+            let grid = RepeatSpec {
+                kind: RepeatKind::Grid {
+                    h_spacing: 3.0,
+                    v_spacing: 0.0,
+                    rows: 1,
+                    cols: 4,
+                    grid_type: TileType::Grid,
+                    flip_rows: false,
+                    flip_cols: false,
+                },
+                source: vec![sq(0.0, 0.0, 10.0)],
+            };
+            let content = vec![Arc::new(Node::new(NodeId(20), NodeKind::Repeat(grid)))];
+            let kind = crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+            let frame = Affine::rotate(angle);
+            let expected = crate::live::envelope_bounds(&content, &kind, frame, Default::default()).unwrap();
+            let warp = Arc::new(Node::new(
+                NodeId(21),
+                NodeKind::Envelope {
+                    content,
+                    kind: Box::new(kind),
+                    frame: Box::new(frame),
+                    options: Default::default(),
+                    fidelity: 1.0,
+                    editing: false,
+                },
+            ));
+            let outer = RepeatSpec::repeater(vec![warp], sq(0.0, 0.0, 50.0));
+            let actual = outer.source_bounds().unwrap();
+            assert!((actual.width() - expected.width()).abs() < 1e-9, "{angle}: {actual:?} vs {expected:?}");
+            assert!((actual.height() - expected.height()).abs() < 1e-9, "{angle}: {actual:?} vs {expected:?}");
+        }
+    }
+
+    #[test]
+    fn review_warp_grid_bounds_use_the_straightened_frame() {
+        let grid = RepeatSpec {
+            kind: RepeatKind::Grid {
+                h_spacing: 9.0,
+                v_spacing: 0.0,
+                rows: 1,
+                cols: 4,
+                grid_type: TileType::Grid,
+                flip_rows: false,
+                flip_cols: false,
+            },
+            source: vec![sq(0.0, 0.0, 10.0)],
+        };
+        let angle = 0.4;
+        let frame = Affine::rotate(angle) * Affine::scale_non_uniform(2.0, 0.75);
+        let to = Affine::rotate(-angle);
+        let mut warp = Node::new(
+            NodeId(21),
+            NodeKind::Envelope {
+                content: vec![Arc::new(Node::new(NodeId(20), NodeKind::Repeat(grid)))],
+                kind: Box::new(crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(Affine::IDENTITY),
+                options: Default::default(),
+                fidelity: 1.0,
+                editing: false,
+            },
+        );
+        warp.transform(frame, false);
+        let mut transformed = warp.clone();
+        transformed.transform(to, false);
+        let NodeKind::Envelope { frame, .. } = &transformed.kind else { panic!("Warp") };
+        assert_eq!(**frame, Affine::IDENTITY);
+        let expected = transformed.geometric_bounds().unwrap();
+        let mut outer = RepeatSpec::repeater(vec![Arc::new(warp)], sq(0.0, 0.0, 100.0));
+        let RepeatKind::Repeater(grid) = &mut outer.kind else { panic!("Repeater") };
+        grid.angle = angle.to_degrees();
+        let RepeatKind::Repeater(grid) = &outer.kind else { panic!("Repeater") };
+        let measured = outer.source_in_frame(grid, outer.source_bounds(), &NestedCount::new(None)).unwrap().unwrap();
+        assert!((expected.width() - measured.width()).abs() < 1e-9, "{measured:?} vs {expected:?}");
+        assert!((expected.height() - measured.height()).abs() < 1e-9, "{measured:?} vs {expected:?}");
+    }
+
+    #[test]
+    fn repeater_measurement_keeps_a_nested_envelopes_frame_reset() {
+        let angle = std::f64::consts::FRAC_PI_2;
+        let envelope = |id, content, bend, frame| {
+            Arc::new(Node::new(
+                NodeId(id),
+                NodeKind::Envelope {
+                    content,
+                    kind: Box::new(crate::live::EnvelopeKind::Warp { style: "arc".into(), bend, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+                    frame: Box::new(frame),
+                    options: Default::default(),
+                    fidelity: 50.0,
+                    editing: false,
+                },
+            ))
+        };
+        let inner = envelope(30, vec![sq(0.0, 0.0, 100.0)], 100.0, Affine::rotate(-angle) * Affine::scale_non_uniform(2.0, 1.0));
+        let outer = envelope(31, vec![inner], 0.0, Affine::rotate(angle));
+        let to = Affine::rotate(angle);
+        let mut transformed = (*outer).clone();
+        transformed.transform(to, true);
+        let expected = transformed.geometric_bounds().unwrap();
+        let measured = measured_node_bounds(&outer, to, &NestedCount::new(None), None, &Cell::new(false)).unwrap();
+        assert!((expected.width() - measured.width()).abs() < 1e-9, "{measured:?} vs {expected:?}");
+        assert!((expected.height() - measured.height()).abs() < 1e-9, "{measured:?} vs {expected:?}");
+    }
+
+    #[test]
+    fn review_warp_empty_and_invalid_measurements_remain_cached() {
+        for invalid in [false, true] {
+            let mut inner = repeater(false);
+            if invalid {
+                let RepeatKind::Repeater(g) = &mut inner.kind else { panic!("grid") };
+                g.extent_w = 0.0;
+            } else {
+                inner.source.remove(0);
+            }
+            let envelope = Arc::new(Node::new(
+                NodeId(30),
+                NodeKind::Envelope {
+                    content: vec![Arc::new(Node::new(NodeId(31), NodeKind::Repeat(inner)))],
+                    kind: Box::new(crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 0.2, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                    frame: Box::new(Affine::IDENTITY),
+                    options: Default::default(),
+                    fidelity: 1.0,
+                    editing: false,
+                },
+            ));
+            let outer = RepeatSpec::repeater(vec![envelope], sq(0.0, 0.0, 50.0));
+            let count = NestedCount::new(None);
+            assert!(outer.measured_layout(&count).bounds.is_none());
+            let measured = SOURCE_LAYOUTS.with(|n| n.get());
+            assert!(outer.measured_layout(&count).bounds.is_none());
+            SOURCE_LAYOUTS.with(|n| assert_eq!(n.get(), measured));
+        }
+    }
+
+    #[test]
+    fn review_rotated_warp_reuses_failed_layout_for_blank_type_pass() {
+        let mut inner = repeater(false);
+        let RepeatKind::Repeater(grid) = &mut inner.kind else { panic!("grid") };
+        grid.extent_w = 0.0;
+        let envelope = Arc::new(Node::new(
+            NodeId(30),
+            NodeKind::Envelope {
+                content: vec![Arc::new(Node::new(NodeId(31), NodeKind::Repeat(inner)))],
+                kind: Box::new(crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(Affine::rotate(0.5)),
+                options: Default::default(),
+                fidelity: 1.0,
+                editing: false,
+            },
+        ));
+        let outer = RepeatSpec::repeater(vec![envelope], sq(0.0, 0.0, 50.0));
+        SOURCE_LAYOUTS.with(|n| n.set(0));
+        assert!(outer.source_bounds().is_none());
+        SOURCE_LAYOUTS.with(|n| assert_eq!(n.get(), 1, "both type passes share the refused layout"));
+    }
+
+    #[test]
+    fn repeater_review_boundary_allows_only_insertion_below() {
+        let mut doc = Document::new(200.0, 200.0);
+        let mut r = repeater(true);
+        for child in &mut r.source {
+            Arc::make_mut(child).id = doc.alloc_id();
+        }
+        let boundary = r.boundary().unwrap().id;
+        let parent = doc.alloc_id();
+        doc.insert(None, 0, Node::new(parent, NodeKind::Repeat(r))).unwrap();
+        let copy = || Node::path(NodeId(100), shapes::rectangle(Rect::new(0.0, 0.0, 2.0, 2.0)), Appearance::default());
+        let before = doc.clone();
+        assert!(doc.insert_beside(vec![(boundary, vec![copy()])], false).is_err());
+        assert!(doc.insert_beside(vec![(boundary, vec![copy()])], true).is_err());
+        assert!(doc.remove_many(&[boundary]).is_err());
+        assert_eq!(doc, before);
+        doc.insert_below(vec![(boundary, vec![copy()])]).unwrap();
+        let NodeKind::Repeat(r) = &doc.node(parent).unwrap().kind else { panic!("repeat") };
+        assert_eq!(r.boundary().unwrap().id, boundary);
+        assert_eq!(r.repeated().last().unwrap().id, NodeId(100));
+        let before = doc.clone();
+        assert!(doc.insert_below(vec![(NodeId(999), vec![copy()])]).is_err());
+        assert!(doc.insert_below(vec![(boundary, vec![]), (boundary, vec![])]).is_err());
+        assert_eq!(doc, before);
+    }
+
+    #[test]
+    fn transform_review_interrupted_nested_repeaters_keep_outer_bounds() {
+        let doc = Document::new(200.0, 200.0);
+        let frame = Affine::rotate(0.2);
+        for (clipped, wrapped) in [(false, false), (true, false), (true, true)] {
+            for empty in [false, true] {
+                let mut inner = repeater(clipped);
+                if empty {
+                    inner.source[0] = sq(0.0, 0.0, 0.0);
+                }
+                let inner = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(inner)));
+                let source = if wrapped {
+                    let group = Arc::new(Node::group(NodeId(4), vec![inner]));
+                    let grid = RepeatSpec::grid(vec![group], 5.0, 5.0);
+                    if !empty {
+                        let exact = grid.bounds_in_frame(&doc.symbol_boxes().with_exact_geometry(), frame, false).unwrap();
+                        let limited = doc.symbol_boxes().with_exact_geometry();
+                        limited.charge_repeat_measurement(crate::MAX_SYMBOL_NODES - 10).unwrap();
+                        SOURCE_LAYOUTS.with(|n| n.set(0));
+                        let estimate = grid.bounds_in_frame(&limited, frame, false).unwrap();
+                        assert_eq!(SOURCE_LAYOUTS.with(std::cell::Cell::get), 1, "reuse the interrupted source estimate");
+                        assert!(estimate.inflate(1e-9, 1e-9).contains_rect(exact));
+                    }
+                    Arc::new(Node::new(NodeId(5), NodeKind::Repeat(grid)))
+                } else {
+                    inner
+                };
+                let mut outer = repeater(clipped);
+                outer.source[0] = source;
+                let RepeatKind::Repeater(grid) = &mut outer.kind else { panic!("expected a Repeater") };
+                grid.angle = 23.0;
+                let exact = outer.bounds_in_frame(&doc.symbol_boxes().with_exact_geometry(), frame, false);
+                assert_eq!(exact.is_none(), empty);
+
+                let limited = doc.symbol_boxes().with_exact_geometry();
+                limited.charge_repeat_measurement(crate::MAX_SYMBOL_NODES - 10).unwrap();
+                let estimate = outer.bounds_in_frame(&limited, frame, false);
+                if !empty {
+                    assert!(limited.geometric_work_limit_hit());
+                }
+                assert_eq!(estimate.is_none(), empty, "clipped={clipped}, wrapped={wrapped}, empty={empty}");
+                if let (Some(estimate), Some(exact)) = (estimate, exact) {
+                    assert!(estimate.inflate(1e-9, 1e-9).contains_rect(exact));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn transform_review_partial_repeater_source_in_frame_keeps_an_estimate() {
+        let doc = Document::new(200.0, 200.0);
+        let inner = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(repeater(true))));
+        let point = sq(10.0, 10.0, 0.0);
+        let mut outer = repeater(true);
+        outer.source[0] = inner;
+        outer.source.insert(1, point);
+        let RepeatKind::Repeater(grid) = &mut outer.kind else { panic!("expected a Repeater") };
+        grid.angle = 23.0;
+
+        let work = std::cell::Cell::new(0);
+        let charge = |amount| {
+            work.set(work.get() + amount);
+            Some(())
+        };
+        let meter = NestedCount::with_charge(None, Some(&charge));
+        let (source, interrupted) = outer.budget_source_bounds(&meter);
+        assert!(source.is_some() && !interrupted);
+        let exact = doc.symbol_boxes().with_exact_geometry();
+        let bounds = outer.bounds_in_frame(&exact, Affine::IDENTITY, false).unwrap();
+        assert!(!exact.geometric_work_limit_hit());
+
+        // Leave enough work for the document-space source, but none for its turned boundary.
+        let limited = doc.symbol_boxes().with_exact_geometry();
+        limited.charge_repeat_measurement(crate::MAX_SYMBOL_NODES - work.get()).unwrap();
+        let estimate = outer.bounds_in_frame(&limited, Affine::IDENTITY, false);
+        assert!(limited.geometric_work_limit_hit());
+        assert_eq!(estimate, Some(bounds));
+
+        outer.source.remove(0);
+        let exact = doc.symbol_boxes().with_exact_geometry();
+        assert!(outer.bounds_in_frame(&exact, Affine::IDENTITY, false).is_none(), "a completed point-only source cannot fit");
+        assert!(!exact.geometric_work_limit_hit());
+        assert!(outer.bounds_in_frame(&limited, Affine::IDENTITY, false).is_none(), "the point can still be measured without shared work");
+    }
+
+    #[test]
+    fn repeater_fallback_uses_the_existing_layout_and_retains_empty_results() {
+        let doc = Document::new(200.0, 200.0);
+        let frame = Affine::rotate(0.2);
+        for repeat in [repeater(true), repeater(false), RepeatSpec::repeater(vec![sq(0.0, 0.0, 0.0)], sq(0.0, 0.0, 100.0))] {
+            let exact = repeat.bounds_in_frame(&doc.symbol_boxes().with_exact_geometry(), frame, false);
+            let limited = doc.symbol_boxes().with_exact_geometry();
+            assert!(limited.charge_repeat_measurement(u64::MAX).is_none());
+            SOURCE_LAYOUTS.with(|n| n.set(0));
+            let fallback = repeat.bounds_in_frame(&limited, frame, false);
+            assert_eq!(SOURCE_LAYOUTS.with(std::cell::Cell::get), 1);
+            assert_eq!(fallback.is_some(), exact.is_some());
+            if let (Some(bounds), Some(outline)) = (fallback, exact) {
+                let bounds = bounds.inflate(1e-9, 1e-9);
+                assert_eq!(bounds.union(outline), bounds);
+            }
+        }
+    }
+
+    #[test]
+    fn repeater_review_layout_cache_retains_only_measurements() {
+        // A budget walk may visit hundreds of large nested grids. Its summaries must not
+        // own placement buffers, including buffers for empty or rejected layouts.
+        assert!(!std::mem::needs_drop::<RepeatLayout>(), "cached measurements must not own allocations");
+        let valid = repeater(true);
+        let empty = RepeatSpec::repeater(vec![sq(0.0, 0.0, 0.0)], sq(0.0, 0.0, 100.0));
+        let mut invalid = repeater(false);
+        let RepeatKind::Repeater(g) = &mut invalid.kind else { panic!("repeater") };
+        g.extent_w = f64::NAN;
+        let count = NestedCount::new(None);
+        for r in [&valid, &empty, &invalid] {
+            let layout = r.measured_layout(&count);
+            assert_eq!(layout.placement_count, r.transforms(None).len());
+            assert_eq!(layout.bounds.is_some(), std::ptr::eq(r, &valid));
+            assert!(Arc::ptr_eq(&layout, &r.measured_layout(&count)));
+        }
+    }
+
+    #[test]
+    fn grid_offsets() {
+        assert!(close(tile_offset(TileType::Grid, 10.0, 20.0, 2, 3), Vec2::new(20.0, 60.0)));
+        assert!(close(tile_offset(TileType::Grid, 10.0, 20.0, -1, -1), Vec2::new(-10.0, -20.0)));
+        assert_eq!(tile_period(TileType::Grid, 10.0, 20.0), (10.0, 20.0));
+    }
+
+    #[test]
+    fn brick_by_row_offsets() {
+        let t = TileType::BrickByRow { offset: 0.5 };
+        assert!(close(tile_offset(t, 10.0, 20.0, 0, 1), Vec2::new(5.0, 20.0)));
+        assert!(close(tile_offset(t, 10.0, 20.0, 0, 2), Vec2::new(0.0, 40.0)));
+        assert!(close(tile_offset(t, 10.0, 20.0, 1, -1), Vec2::new(15.0, -20.0)));
+        assert_eq!(tile_period(t, 10.0, 20.0), (10.0, 40.0));
+        let t3 = TileType::BrickByRow { offset: 1.0 / 3.0 };
+        assert_eq!(tile_period(t3, 10.0, 20.0), (10.0, 60.0));
+    }
+
+    #[test]
+    fn brick_by_column_offsets() {
+        let t = TileType::BrickByColumn { offset: 0.25 };
+        assert!(close(tile_offset(t, 10.0, 20.0, 1, 0), Vec2::new(10.0, 5.0)));
+        assert!(close(tile_offset(t, 10.0, 20.0, 3, 1), Vec2::new(30.0, 35.0)));
+        assert_eq!(tile_period(t, 10.0, 20.0), (40.0, 20.0));
+    }
+
+    #[test]
+    fn hex_offsets() {
+        let c = TileType::HexByColumn;
+        assert!(close(tile_offset(c, 10.0, 20.0, 1, 0), Vec2::new(7.5, 10.0)));
+        assert!(close(tile_offset(c, 10.0, 20.0, 2, 1), Vec2::new(15.0, 20.0)));
+        assert!(close(tile_offset(c, 10.0, 20.0, -1, 0), Vec2::new(-7.5, 10.0)));
+        assert_eq!(tile_period(c, 10.0, 20.0), (15.0, 20.0));
+        let r = TileType::HexByRow;
+        assert!(close(tile_offset(r, 10.0, 20.0, 0, 1), Vec2::new(5.0, 15.0)));
+        assert!(close(tile_offset(r, 10.0, 20.0, 1, 2), Vec2::new(10.0, 30.0)));
+        assert_eq!(tile_period(r, 10.0, 20.0), (10.0, 30.0));
+    }
+
+    #[test]
+    fn tilings_are_periodic_on_their_period() {
+        // Every instance shifted by the period is again an instance.
+        for tt in [
+            TileType::Grid,
+            TileType::BrickByRow { offset: 0.5 },
+            TileType::BrickByColumn { offset: 0.25 },
+            TileType::HexByColumn,
+            TileType::HexByRow,
+        ] {
+            let (w, h) = (10.0, 20.0);
+            let (pw, ph) = tile_period(tt, w, h);
+            let all: Vec<Vec2> = (-8..8).flat_map(|j| (-8..8).map(move |i| tile_offset(tt, w, h, i, j))).collect();
+            for o in all.iter().filter(|o| o.x.abs() < 30.0 && o.y.abs() < 30.0) {
+                for d in [Vec2::new(pw, 0.0), Vec2::new(0.0, ph)] {
+                    assert!(all.iter().any(|p| close(*p, *o + d)), "{tt:?} {o:?}+{d:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tile_type_parse() {
+        assert_eq!(TileType::parse("brickByRow", Some(0.25)), Some(TileType::BrickByRow { offset: 0.25 }));
+        assert_eq!(TileType::parse("hex-by-row", None), Some(TileType::HexByRow));
+        assert_eq!(TileType::parse("nope", None), None);
+        for id in TileType::IDS {
+            assert_eq!(TileType::parse(id, None).unwrap().id(), id);
+        }
+    }
+
+    #[test]
+    fn preview_paint_order_respects_overlap() {
+        let mut def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
+        def.copies = 3;
+        assert!(close(*def.preview_offsets_in_paint_order().last().unwrap(), Vec2::new(-10.0, -10.0)));
+        let mut d2 = def.clone();
+        d2.overlap = Overlap { right_in_front: true, bottom_in_front: true };
+        assert!(close(*d2.preview_offsets_in_paint_order().last().unwrap(), Vec2::new(10.0, 10.0)));
+        assert_eq!(def.preview_offsets_in_paint_order().len(), 9);
+        let (before, after) = def.preview_offsets_dimmed_sides();
+        assert_eq!(before.len() + after.len(), 8);
+        assert!(before.iter().all(|o| *o != Vec2::ZERO) && after.iter().all(|o| *o != Vec2::ZERO));
+    }
+
+    #[test]
+    fn covering_offsets_and_overlap_order() {
+        let def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
+        let offs = def.offsets_covering(Rect::new(0.0, 0.0, 30.0, 20.0));
+        // 3×2 tiles fully inside, plus neighbours touching the edges are excluded (strict overlap).
+        assert_eq!(offs.len(), 6, "{offs:?}");
+        // Left/top in front: the top-left tile is drawn last.
+        assert!(close(*offs.last().unwrap(), Vec2::ZERO));
+        let mut d2 = def.clone();
+        d2.overlap = Overlap { right_in_front: true, bottom_in_front: true };
+        assert!(close(*d2.offsets_covering(Rect::new(0.0, 0.0, 30.0, 20.0)).last().unwrap(), Vec2::new(20.0, 10.0)));
+    }
+
+    /// Art far from its tile is placed only where it touches the region: the positions between
+    /// the tile and the art don't count.
+    #[test]
+    fn art_far_from_its_tile_covers_only_where_it_touches() {
+        let near = PatternDef::new("near", vec![sq(0.0, 0.0, 10.0)]);
+        let far = PatternDef { tile: near.tile, ..PatternDef::new("far", vec![sq(-1000.0, -1000.0, 10.0)]) };
+        let region = Rect::new(0.0, 0.0, 30.0, 20.0);
+        let (near, far) = (near.offsets_covering(region), far.offsets_covering(region));
+        assert!(!far.is_empty() && far.len() <= 2 * near.len(), "{} vs {}", far.len(), near.len());
+    }
+
+    /// The 250,000-position budget is shared by the art's box and the tile's: a region each box
+    /// alone could count, but not both, gives none.
+    #[test]
+    fn far_art_and_its_tile_share_one_position_budget() {
+        let near = PatternDef::new("near", vec![sq(0.0, 0.0, 10.0)]);
+        // Far enough that the two boxes' index ranges don't overlap.
+        let far = PatternDef { tile: near.tile, ..PatternDef::new("far", vec![sq(-10000.0, -10000.0, 10.0)]) };
+        // 160,801 positions for each box, 321,602 for both.
+        let big = Rect::new(0.0, 0.0, 3950.0, 3950.0);
+        assert!(!near.offsets_covering(big).is_empty());
+        assert!(far.offsets_covering(big).is_empty());
+        assert!(!far.offsets_covering(Rect::new(0.0, 0.0, 3000.0, 3000.0)).is_empty());
+    }
+
+    /// Positions in both boxes' ranges count once: art whose range overlaps the tile's is placed
+    /// where the union of the two ranges fits under the budget, though the ranges add up to more.
+    #[test]
+    fn positions_both_far_boxes_reach_count_once_in_the_budget() {
+        let near = PatternDef::new("near", vec![sq(0.0, 0.0, 10.0)]);
+        let far = PatternDef { tile: near.tile, ..PatternDef::new("far", vec![sq(-1000.0, -1000.0, 10.0)]) };
+        // 160,801 positions for each box, 231,001 for both together.
+        assert_eq!(far.offsets_covering(Rect::new(0.0, 0.0, 3950.0, 3950.0)).len(), 225_025);
+    }
+
+    /// The cap bounds the positions the walk visits, both ends of each range included: a region
+    /// whose ranges hold exactly 250,000 positions is placed, one whose ranges hold 250,001 isn't.
+    #[test]
+    fn the_position_cap_counts_every_position_the_walk_visits() {
+        let def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
+        let count = |r: Rect| def.covering_ranges(r).map(|(_, v)| v.iter().map(|r| (r.1 - r.0 + 1) * (r.3 - r.2 + 1)).sum::<i64>());
+        // 500 x 500 positions.
+        let full = Rect::new(0.0, 0.0, 4940.0, 4940.0);
+        assert_eq!(count(full), Some(250_000));
+        assert!(!def.offsets_covering(full).is_empty());
+        // 53 x 4,716 = 249,948 positions; one row more is 53 x 4,717 = 250,001.
+        assert_eq!(count(Rect::new(0.0, 0.0, 470.0, 47_100.0)), Some(249_948));
+        assert!(def.offsets_covering(Rect::new(0.0, 0.0, 470.0, 47_110.0)).is_empty());
+    }
+
+    /// A region far too large to count for either box gives none, though the two boxes' counts
+    /// and the positions they share are all too large to hold. Checked on the ranges, not by
+    /// walking them, so a regression fails instead of running out of memory.
+    #[test]
+    fn far_art_in_a_region_too_large_for_either_box_has_no_offsets() {
+        let far = PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("far", vec![sq(-1000.0, -1000.0, 10.0)]) };
+        assert!(far.covering_ranges(Rect::new(0.0, 0.0, 1e12, 1e12)).is_none());
+    }
+
+    /// Where the art's box and the tile's both reach the region, each instance comes once, in
+    /// paint order.
+    #[test]
+    fn far_art_instances_come_once_in_paint_order() {
+        let base = PatternDef::new("near", vec![sq(0.0, 0.0, 10.0)]);
+        let region = Rect::new(0.0, 0.0, 2000.0, 20.0);
+        // Art in the tile's rows, and art 3 rows up, so some rows are in only one box's range.
+        // The tile reaches the region from (0, 0), the art up to `last`.
+        let cases = [(-1000.0, 0.0, Vec2::new(2990.0, 10.0)), (-1000.0, -30.0, Vec2::new(2990.0, 40.0))];
+        for ((x, y, last), (right, down)) in
+            cases.into_iter().flat_map(|c| [(false, false), (true, false), (false, true), (true, true)].map(|o| (c, o)))
+        {
+            let far = PatternDef {
+                tile: base.tile,
+                overlap: Overlap { right_in_front: right, bottom_in_front: down },
+                ..PatternDef::new("far", vec![sq(x, y, 10.0)])
+            };
+            let offs = far.offsets_covering(region);
+            assert!(offs.contains(&Vec2::ZERO) && offs.contains(&last), "{y}");
+            for p in offs.windows(2) {
+                let row = if down { p[0].y.total_cmp(&p[1].y) } else { p[1].y.total_cmp(&p[0].y) };
+                let col = if right { p[0].x.total_cmp(&p[1].x) } else { p[1].x.total_cmp(&p[0].x) };
+                assert_eq!(row.then(col), std::cmp::Ordering::Less, "{y} {right} {down}: {:?}", p);
+            }
+        }
+    }
+
+    /// A symbol instance is measured without its symbol's art: where its tile reaches the region,
+    /// the instance is counted though its measured box doesn't.
+    #[test]
+    fn a_symbol_instance_in_the_tile_is_counted_where_its_tile_reaches() {
+        let inst = Arc::new(Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: Default::default() }));
+        let def = PatternDef { tile: Rect::new(0.0, 0.0, 100.0, 100.0), ..PatternDef::new("p", vec![inst]) };
+        assert!(def.offsets_covering(Rect::new(50.0, 50.0, 60.0, 60.0)).contains(&Vec2::ZERO));
+    }
+
+    /// An effect paints past the art's box (which leaves effects out): where the tile reaches the
+    /// region, the instance is placed there.
+    #[test]
+    fn art_whose_shadow_paints_in_the_tile_is_placed_where_the_tile_reaches() {
+        let mut dot = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        dot.appearance.effects.push(crate::Effect {
+            id: "stylize.dropShadow".into(),
+            params: serde_json::json!({"x": 50, "y": 0, "blur": 0}),
+            visible: true,
+        });
+        let def = PatternDef { tile: Rect::new(0.0, 0.0, 100.0, 100.0), ..PatternDef::new("p", vec![Arc::new(dot)]) };
+        assert_eq!(def.instances_in(Affine::IDENTITY, Rect::new(52.0, 2.0, 58.0, 8.0)).len(), 1);
+    }
+
+    /// Art crossing the tile's edge whose drop shadow paints outside both the art's box and the
+    /// tile: the copy whose shadow reaches the region is placed, as the box round art and tile
+    /// places it.
+    #[test]
+    fn a_shadow_of_art_crossing_the_tile_edge_is_placed_where_it_paints() {
+        let mut dot = Node::path(NodeId(1), shapes::rectangle(Rect::new(90.0, 40.0, 110.0, 50.0)), Appearance::default());
+        dot.appearance.effects.push(crate::Effect {
+            id: "stylize.dropShadow".into(),
+            params: serde_json::json!({"x": 7, "y": 7, "blur": 0}),
+            visible: true,
+        });
+        let def = PatternDef { tile: Rect::new(0.0, 0.0, 100.0, 100.0), ..PatternDef::new("p", vec![Arc::new(dot)]) };
+        // The copy one tile left paints its shadow at (-3, 47)-(17, 57).
+        assert!(def.offsets_covering(Rect::new(0.0, 52.0, 300.0, 300.0)).contains(&Vec2::new(-100.0, 0.0)));
+    }
+
+    /// A symbol instance on the tile's edge, measured without its symbol as a small square: the
+    /// copy one tile left, whose symbol may paint in the region, is placed.
+    #[test]
+    fn a_symbol_instance_on_the_tile_edge_is_placed_where_its_symbol_may_paint() {
+        let inst = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::translate((100.0, 50.0)) });
+        let def = PatternDef { tile: Rect::new(0.0, 0.0, 100.0, 100.0), ..PatternDef::new("p", vec![Arc::new(inst)]) };
+        assert!(def.offsets_covering(Rect::new(0.0, 65.0, 300.0, 300.0)).contains(&Vec2::new(-100.0, 0.0)));
+    }
+
+    #[test]
+    fn a_region_too_large_to_count_has_no_offsets() {
+        // A pattern scaled by 1e-20 covers a 100 pt square with a region of 1e22 pt.
+        let def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
+        assert!(def.offsets_covering(Rect::new(-1e22, -1e22, 1e22, 1e22)).is_empty());
+        assert!(def.offsets_covering(Rect::new(f64::NEG_INFINITY, 0.0, f64::INFINITY, 10.0)).is_empty());
+        // Far out, a region one tile wide and 1e12 pt tall still counts its rows.
+        assert!(def.offsets_covering(Rect::new(1e18, 0.0, 1e18, 1e12)).is_empty());
+        let tiny = Affine::scale(1e-20);
+        assert!(def.instances_in(tiny, Rect::new(0.0, 0.0, 100.0, 100.0)).is_empty());
+    }
+
+    #[test]
+    fn instances_follow_paint_xf() {
+        let def = PatternDef::new("p", vec![sq(100.0, 100.0, 10.0)]);
+        let n = def.instances_in(Affine::translate((3.0, 0.0)), Rect::new(0.0, 0.0, 20.0, 10.0));
+        let xs: Vec<f64> = n.iter().filter_map(|n| n.geometric_bounds()).map(|b| b.x0).collect();
+        assert!(xs.contains(&3.0) && xs.contains(&-7.0) && xs.contains(&13.0), "{xs:?}");
+        assert!(n.iter().all(|n| n.id == NodeId(0)));
+    }
+
+    #[test]
+    fn instances_carry_unlinked_masks_with_them() {
+        let mut art = (*sq(100.0, 100.0, 10.0)).clone();
+        let mut mask = crate::node::OpacityMask::new((*sq(100.0, 100.0, 5.0)).clone(), true);
+        mask.linked = false;
+        art.extras_mut().mask = Some(Box::new(mask));
+        let def = PatternDef::new("p", vec![Arc::new(art)]);
+        for n in def.instances_in(Affine::translate((3.0, 0.0)), Rect::new(0.0, 0.0, 20.0, 10.0)) {
+            let (b, m) = (n.geometric_bounds().unwrap(), n.extras().mask.as_ref().unwrap());
+            assert_eq!(m.art.geometric_bounds().unwrap().origin(), b.origin(), "the mask moves with its art");
+            assert!(!m.linked, "the mask stays unlinked");
+        }
+        // An unlinked mask inside a linked mask's art moves too.
+        let mut inner = (*sq(100.0, 100.0, 5.0)).clone();
+        let mut nested = crate::node::OpacityMask::new((*sq(100.0, 100.0, 2.0)).clone(), true);
+        nested.linked = false;
+        inner.extras_mut().mask = Some(Box::new(nested));
+        let mut art = (*sq(100.0, 100.0, 10.0)).clone();
+        art.extras_mut().mask = Some(Box::new(crate::node::OpacityMask::new(inner, true)));
+        let def = PatternDef::new("p", vec![Arc::new(art)]);
+        for n in def.instances_in(Affine::translate((3.0, 0.0)), Rect::new(0.0, 0.0, 20.0, 10.0)) {
+            let outer = n.extras().mask.as_ref().unwrap();
+            let nested = outer.art.extras().mask.as_ref().unwrap();
+            assert_eq!(nested.art.geometric_bounds().unwrap().origin(), n.geometric_bounds().unwrap().origin());
+        }
+    }
+
+    #[test]
+    fn preview_offsets_count() {
+        let mut def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
+        assert_eq!(def.preview_offsets().len(), 24);
+        def.copies = 3;
+        assert_eq!(def.preview_offsets().len(), 8);
+    }
+
+    #[test]
+    fn radial_transforms() {
+        let r = RepeatSpec::radial(vec![sq(-5.0, -105.0, 10.0)], 4, Some(100.0));
+        let RepeatKind::Radial { center, .. } = r.kind else { panic!() };
+        assert!((center - Point::new(0.0, -0.0)).hypot() < 1e-9, "{center:?}");
+        let cs: Vec<Point> = r.transforms(None).iter().map(|m| *m * Point::new(0.0, -100.0)).collect();
+        assert!((cs[0] - Point::new(0.0, -100.0)).hypot() < 1e-9);
+        assert!((cs[1] - Point::new(100.0, 0.0)).hypot() < 1e-9, "{cs:?}");
+        assert!((cs[2] - Point::new(0.0, 100.0)).hypot() < 1e-9);
+        assert_eq!(r.expand(None).len(), 4);
+    }
+
+    #[test]
+    fn radial_radius_is_authoritative() {
+        let mut r = RepeatSpec::radial(vec![sq(-5.0, -105.0, 10.0)], 6, Some(100.0));
+        if let RepeatKind::Radial { radius, .. } = &mut r.kind {
+            *radius = 50.0;
+        }
+        let m = r.transforms(None)[0];
+        assert!((m * Point::new(0.0, -100.0) - Point::new(0.0, -50.0)).hypot() < 1e-9);
+    }
+
+    #[test]
+    fn grid_repeat_transforms() {
+        let g = RepeatSpec::grid(vec![sq(0.0, 0.0, 10.0)], 5.0, 2.0);
+        let t = g.transforms(None);
+        assert_eq!(t.len(), 9);
+        assert!((t[1] * Point::ZERO - Point::new(15.0, 0.0)).hypot() < 1e-9);
+        assert!((t[3] * Point::ZERO - Point::new(0.0, 12.0)).hypot() < 1e-9);
+        assert_eq!(g.bounds(None), Some(Rect::new(0.0, 0.0, 40.0, 34.0)));
+    }
+
+    #[test]
+    fn grid_repeat_flip() {
+        let mut g = RepeatSpec::grid(vec![sq(0.0, 0.0, 10.0)], 0.0, 0.0);
+        if let RepeatKind::Grid { flip_cols, .. } = &mut g.kind {
+            *flip_cols = true;
+        }
+        let t = g.transforms(None);
+        // Column 1 is mirrored about the source centre, then moved one tile right.
+        assert!((t[1] * Point::new(0.0, 0.0) - Point::new(20.0, 0.0)).hypot() < 1e-9);
+    }
+
+    #[test]
+    fn mirror_transforms() {
+        let m = RepeatSpec::mirror(vec![sq(0.0, 0.0, 10.0)], 90.0, 5.0);
+        let t = m.transforms(None);
+        assert_eq!(t.len(), 2);
+        assert!((t[1] * Point::new(0.0, 3.0) - Point::new(30.0, 3.0)).hypot() < 1e-9);
+        let b = m.bounds(None).unwrap();
+        assert!((b.x1 - 30.0).abs() < 1e-9 && b.x0.abs() < 1e-9 && (b.y1 - 10.0).abs() < 1e-9, "{b:?}");
+        // Horizontal axis.
+        let h = reflect_about(Point::new(0.0, 10.0), 0.0);
+        assert!((h * Point::new(4.0, 0.0) - Point::new(4.0, 20.0)).hypot() < 1e-9);
+    }
+
+    #[test]
+    fn repeat_transform_moves_arrangement() {
+        let mut r = RepeatSpec::radial(vec![sq(-5.0, -105.0, 10.0)], 4, Some(100.0));
+        let before = r.bounds(None).unwrap();
+        r.transform(Affine::translate((50.0, 0.0)), false);
+        let after = r.bounds(None).unwrap();
+        assert!((after.x0 - before.x0 - 50.0).abs() < 1e-9);
+        let mut m = RepeatSpec::mirror(vec![sq(0.0, 0.0, 10.0)], 90.0, 5.0);
+        m.transform(Affine::rotate(std::f64::consts::FRAC_PI_2), false);
+        let RepeatKind::Mirror { angle, .. } = m.kind else { panic!() };
+        assert!((angle.rem_euclid(180.0) - 0.0).abs() < 1e-9 || (angle.rem_euclid(180.0) - 180.0).abs() < 1e-9, "{angle}");
+    }
+
+    #[test]
+    fn nested_repeats_share_one_instance_budget() {
+        // Instances made in all, counted from the transforms without drawing any.
+        fn made(r: &RepeatSpec) -> usize {
+            let each: usize = r.source.iter().map(|s| if let NodeKind::Repeat(n) = &s.kind { made(n) } else { 1 }).sum();
+            r.transforms(None).len().saturating_mul(each)
+        }
+        let grid = |source: Arc<Node>| {
+            let mut g = RepeatSpec::grid(vec![source], 0.0, 0.0);
+            if let RepeatKind::Grid { rows, cols, .. } = &mut g.kind {
+                *rows = 500;
+                *cols = 500;
+            }
+            g
+        };
+        let repeat = |r: RepeatSpec| Arc::new(Node::new(NodeId(2), NodeKind::Repeat(r)));
+        // One grid keeps all its instances.
+        let inner = grid(sq(0.0, 0.0, 1.0));
+        assert_eq!(made(&inner), 250_000);
+        // A 500 × 500 grid of it made 62.5 billion.
+        let outer = grid(repeat(inner.clone()));
+        assert!(made(&outer) <= 250_000, "{} instances", made(&outer));
+        assert_eq!(outer.expand(None).len(), outer.transforms(None).len());
+        assert!(made(&RepeatSpec::mirror(vec![repeat(inner)], 90.0, 5.0)) <= 250_000);
+        // Small nests are left as they are.
+        let small = RepeatSpec::mirror(vec![repeat(RepeatSpec::grid(vec![sq(0.0, 0.0, 10.0)], 1.0, 1.0))], 90.0, 5.0);
+        assert_eq!(made(&small), 18);
+    }
+
+    #[test]
+    fn repeats_in_opacity_masks_share_the_instance_budget() {
+        let grid = |source: Arc<Node>| {
+            let mut g = RepeatSpec::grid(vec![source], 0.0, 0.0);
+            if let RepeatKind::Grid { rows, cols, .. } = &mut g.kind {
+                *rows = 500;
+                *cols = 500;
+            }
+            g
+        };
+        // A shape masked by a 500 × 500 grid draws the grid again for each copy.
+        let inner = Node::new(NodeId(3), NodeKind::Repeat(grid(sq(0.0, 0.0, 1.0))));
+        let mut masked = (*sq(0.0, 0.0, 1.0)).clone();
+        masked.extras_mut().mask = Some(Box::new(crate::node::OpacityMask::new(inner, true)));
+        let outer = grid(Arc::new(masked.clone()));
+        assert_eq!(outer.transforms(None).len(), 1);
+        // A disabled mask is not drawn, so it costs nothing.
+        if let Some(m) = &mut masked.extras_mut().mask {
+            m.disabled = true;
+        }
+        assert_eq!(grid(Arc::new(masked)).transforms(None).len(), 250_000);
+    }
+
+    #[test]
+    fn a_large_source_keeps_fewer_copies() {
+        let mut g = RepeatSpec::grid((0..1000).map(|i| sq(i as f64, 0.0, 1.0)).collect(), 0.0, 0.0);
+        if let RepeatKind::Grid { rows, cols, .. } = &mut g.kind {
+            *rows = 500;
+            *cols = 500;
+        }
+        // Each copy is 1000 paths of 4 anchors: far fewer than 250 000 of them fit.
+        let kept = g.transforms(None).len();
+        assert!(kept.saturating_mul(5000) <= MAX_REPEAT_COPIES, "{kept} copies kept");
+        assert!(kept > 1);
+    }
+
+    #[test]
+    fn serde_roundtrip() {
+        let mut def = PatternDef::new("Dots", vec![sq(0.0, 0.0, 10.0)]);
+        def.tile_type = TileType::HexByRow;
+        let s = serde_json::to_string(&def).unwrap();
+        assert_eq!(serde_json::from_str::<PatternDef>(&s).unwrap(), def);
+        let n = Node::new(NodeId(5), NodeKind::Repeat(RepeatSpec::grid(vec![sq(0.0, 0.0, 10.0)], 1.0, 2.0)));
+        let s = serde_json::to_string(&n).unwrap();
+        assert_eq!(serde_json::from_str::<Node>(&s).unwrap(), n);
+        // Old pattern paints (no xf) still load.
+        let p: Paint = serde_json::from_str(r#"{"type":"pattern","pattern":"Dots"}"#).unwrap();
+        assert_eq!(p, pattern_paint("Dots"));
+    }
+
+    fn repeater(clipped: bool) -> RepeatSpec {
+        let boundary = Arc::new(Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art()));
+        let mut r = RepeatSpec::repeater(vec![sq(0.0, 0.0, 10.0)], boundary);
+        if let RepeatKind::Repeater(g) = &mut r.kind {
+            g.clipped = clipped;
+        }
+        r
+    }
+
+    #[test]
+    fn an_outer_repeat_budgets_a_clipped_repeaters_boundary() {
+        let mut inner = repeater(true);
+        inner.source.pop();
+        inner.source.push(Arc::new(Node::new(
+            NodeId(2),
+            NodeKind::Compound { children: (0..2000).map(|_| sq(0.0, 0.0, 100.0)).collect(), rule: craft_geom::FillRule::NonZero },
+        )));
+        let count = NestedCount::new(None);
+        let boundary_cost = count.nodes(std::slice::from_ref(inner.boundary().unwrap())).copies;
+        let copy_cost = count.nodes(inner.repeated()).copies;
+        let expanded_cost = inner.instances(None) * (copy_cost + 1) + boundary_cost + 2;
+        assert_eq!(inner.in_all(&count).copies, expanded_cost, "the boundary and clip group are copied once per Repeater");
+        let mut outer = RepeatSpec::grid(vec![Arc::new(Node::new(NodeId(3), NodeKind::Repeat(inner)))], 0.0, 0.0);
+        if let RepeatKind::Grid { rows, cols, .. } = &mut outer.kind {
+            (*rows, *cols) = (500, 500);
+        }
+        let kept = outer.instances(None);
+        assert!(kept > 0);
+        assert!(kept * expanded_cost <= MAX_REPEAT_COPIES, "the outer copies include the complex boundary");
+    }
+
+    #[test]
+    fn reflecting_overlapping_copies_preserves_their_paint_order() {
+        for fixed_tile_count in [false, true] {
+            for vertical_first in [false, true] {
+                let mut r = repeater(false);
+                if let RepeatKind::Repeater(g) = &mut r.kind {
+                    g.content = 250.0;
+                    g.space_x = -2.0;
+                    g.space_y = -2.0;
+                    g.fixed_tile_count = fixed_tile_count;
+                    g.vertical_first = vertical_first;
+                    g.shift_x = 25.0;
+                    g.shift_y = 35.0;
+                }
+                let mirror = Affine::scale_non_uniform(1.0, -1.0);
+                let mut expected = r.expand(None);
+                assert!(expected.len() > 1);
+                for copy in &mut expected {
+                    copy.transform(mirror, false);
+                }
+                r.transform(mirror, false);
+                let actual = r.expand(None);
+                assert_eq!(actual.len(), expected.len());
+                for (a, b) in actual.iter().zip(&expected) {
+                    let a = a.geometric_bounds().unwrap();
+                    let b = b.geometric_bounds().unwrap();
+                    assert!(a.center().distance(b.center()) < 1e-6, "paint order: {a:?}, {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_clipped_repeater_expands_to_its_boundary_clipping_the_copies() {
+        let r = repeater(true);
+        assert_eq!(r.repeated().len(), 1);
+        assert_eq!(r.boundary().map(|b| b.id), Some(NodeId(2)));
+        let out = r.expand(None);
+        let [g] = out.as_slice() else { panic!("one clip group: {}", out.len()) };
+        let NodeKind::Group { children, clip: true } = &g.kind else { panic!("a clip group") };
+        let NodeKind::Path { clipping: true, .. } = &children[0].kind else { panic!("the boundary clips") };
+        assert_eq!(children[0].appearance.fill_paint(), Paint::None, "the clipping path paints nothing");
+        assert_eq!(children.len() - 1, r.instances(None));
+        assert!(children.iter().all(|c| c.id == NodeId(0)));
+        // The copies show the shape only: 12.5 point steps over 100 points, past both edges.
+        assert!(r.instances(None) > 1);
+        let b = r.bounds(None).unwrap();
+        assert_eq!(b, Rect::new(0.0, 0.0, 100.0, 100.0), "clipped to the boundary");
+    }
+
+    #[test]
+    fn generated_nested_repeaters_keep_transformed_samples_with_stationary_patterns() {
+        use crate::OpacityMask;
+        use crate::repeater::BackdropSample;
+
+        let sample = Arc::new(BackdropSample::new(1, 1, Affine::IDENTITY, vec![[0, 0, 0]]).unwrap());
+        for placement in ["fill", "stroke", "compound", "mask", "disabled mask", "solid"] {
+            let mut r = repeater(false);
+            let boundary = Arc::make_mut(r.source.last_mut().unwrap());
+            let patterned = Appearance::basic(pattern_paint("Backdrop"), Paint::None, 0.0);
+            match placement {
+                "fill" => boundary.appearance = patterned.into(),
+                "stroke" => boundary.appearance = Appearance::basic(Paint::None, pattern_paint("Backdrop"), 1.0).into(),
+                "compound" => {
+                    let mut child = sq(0.0, 0.0, 100.0);
+                    Arc::make_mut(&mut child).appearance = patterned.into();
+                    boundary.kind = NodeKind::Compound { children: vec![child], rule: craft_geom::FillRule::NonZero };
+                }
+                "mask" | "disabled mask" => {
+                    let mut art = sq(0.0, 0.0, 100.0);
+                    Arc::make_mut(&mut art).appearance = patterned.into();
+                    let mut mask = OpacityMask::new((*art).clone(), true);
+                    mask.disabled = placement == "disabled mask";
+                    boundary.extras_mut().mask = Some(Box::new(mask));
+                }
+                _ => {}
+            }
+            if let RepeatKind::Repeater(g) = &mut r.kind {
+                g.backdrop.sample = Some(sample.clone());
+            }
+            let outer = RepeatSpec::grid(vec![Arc::new(Node::new(NodeId(3), NodeKind::Repeat(r)))], 10.0, 10.0);
+            let transforms = outer.transforms(None);
+            assert!(transforms.iter().any(|m| *m != Affine::IDENTITY));
+            let copies = outer.expand(None);
+            assert_eq!(copies.len(), transforms.len());
+            for (copy, transform) in copies.iter().zip(transforms) {
+                let [inner] = copy.children().unwrap().as_slice() else { panic!("one nested source") };
+                let NodeKind::Repeat(r) = &inner.kind else { panic!("a nested Repeat") };
+                let RepeatKind::Repeater(g) = &r.kind else { panic!("a Repeater") };
+                let expected = BackdropSample::new(1, 1, transform, vec![[0, 0, 0]]).unwrap();
+                assert_eq!(g.backdrop.sample.as_deref(), Some(&expected), "{placement}: generated copies retain their sampled pixels");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unclipped_repeater_expands_to_whole_copies() {
+        let r = repeater(false);
+        let out = r.expand(None);
+        assert_eq!(out.len(), r.instances(None));
+        assert!(out.iter().all(|c| matches!(c.kind, NodeKind::Group { clip: false, .. })));
+        let b = r.bounds(None).unwrap();
+        assert!(b.x0 >= -5.0 && b.x1 <= 105.0, "whole copies centered inside: {b:?}");
+        assert_ne!(r.bounds(None), repeater(true).bounds(None), "unclipped copies are not cut at the edge");
+    }
+
+    #[test]
+    fn a_clipped_repeater_with_one_small_copy_keeps_its_bounds_when_expanded() {
+        let mut r = repeater(true);
+        if let RepeatKind::Repeater(g) = &mut r.kind {
+            (g.space_x, g.space_y) = (200.0, 200.0);
+        }
+        assert_eq!(r.instances(None), 1);
+        let out = r.expand(None);
+        let [g] = out.as_slice() else { panic!("one clip group") };
+        let NodeKind::Group { children, clip: true } = &g.kind else { panic!("a clip group") };
+        let boundary = children[0].geometric_bounds().unwrap();
+        let copy = children[1].geometric_bounds().unwrap();
+        assert_eq!(copy.center(), boundary.center());
+        assert!(copy.width() < boundary.width() && copy.height() < boundary.height());
+        assert_eq!(r.bounds(None), g.geometric_bounds());
+    }
+
+    #[test]
+    fn repeater_review_nested_boundary_strokes_do_not_inflate_outer_bounds() {
+        let inner = repeater(true);
+        let mut outer = RepeatSpec::repeater(vec![Arc::new(Node::new(NodeId(30), NodeKind::Repeat(inner)))], sq(0.0, 0.0, 200.0));
+        let before = Node::new(NodeId(40), NodeKind::Repeat(outer.clone())).visual_bounds();
+        let NodeKind::Repeat(inner) = &mut Arc::make_mut(&mut outer.source[0]).kind else { panic!("repeat") };
+        let last = inner.source.len() - 1;
+        Arc::make_mut(&mut inner.source[last]).appearance =
+            Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 200.0).into();
+        assert_eq!(Node::new(NodeId(40), NodeKind::Repeat(outer)).visual_bounds(), before);
+    }
+
+    #[test]
+    fn repeater_review_nested_source_preserves_grid_frame_after_rotation() {
+        let inner = RepeatSpec::repeater(vec![sq(0.0, 0.0, 5.0)], sq(0.0, 0.0, 20.0));
+        let mut outer = RepeatSpec::repeater(vec![Arc::new(Node::new(NodeId(30), NodeKind::Repeat(inner)))], sq(0.0, 0.0, 100.0));
+        outer.transform(Affine::rotate(std::f64::consts::FRAC_PI_4), false);
+        let RepeatKind::Repeater(g) = &outer.kind else { panic!("repeat") };
+        let b = outer.repeater_source(g, outer.source_bounds()).unwrap();
+        assert!((b.width() - 20.0).abs() < 1e-8 && (b.height() - 20.0).abs() < 1e-8, "{b:?}");
+    }
+
+    #[test]
+    fn repeater_review_empty_nested_grids_do_not_charge_visible_siblings() {
+        let inner = RepeatSpec::repeater(vec![sq(0.0, 0.0, 0.0)], sq(0.0, 0.0, 100.0));
+        assert_eq!(inner.in_all(&NestedCount::new(None)).instances, 0);
+        let outer = RepeatSpec {
+            kind: RepeatKind::Grid {
+                rows: 10,
+                cols: 10,
+                h_spacing: 0.0,
+                v_spacing: 0.0,
+                grid_type: TileType::Grid,
+                flip_rows: false,
+                flip_cols: false,
+            },
+            source: vec![Arc::new(Node::new(NodeId(30), NodeKind::Repeat(inner))), sq(0.0, 0.0, 10.0)],
+        };
+        assert_eq!(outer.instances(None), 100);
+        assert!(repeater(true).in_all(&NestedCount::new(None)).instances > 0);
+    }
+
+    #[test]
+    fn repeater_review_budget_memo_reuses_valid_empty_and_invalid_layouts() {
+        BUDGET_LAYOUTS.with(|n| n.set(0));
+        let r = repeater(true);
+        let count = NestedCount::new(None);
+        let first = r.in_all(&count);
+        let reads = BUDGET_LAYOUTS.with(|n| n.get());
+        let again = r.in_all(&count);
+        assert_eq!((first.instances, first.copies), (again.instances, again.copies));
+        BUDGET_LAYOUTS.with(|n| assert_eq!(n.get(), reads));
+        let empty = RepeatSpec::repeater(vec![sq(0.0, 0.0, 0.0)], sq(0.0, 0.0, 100.0));
+        assert_eq!(empty.in_all(&count).instances, 0);
+        let empty_reads = BUDGET_LAYOUTS.with(|n| n.get());
+        assert_eq!(empty.in_all(&count).instances, 0);
+        BUDGET_LAYOUTS.with(|n| assert_eq!(n.get(), empty_reads));
+        let mut invalid = repeater(true);
+        let RepeatKind::Repeater(g) = &mut invalid.kind else { panic!("a Repeater") };
+        g.extent_w = f64::NAN;
+        assert_eq!(invalid.in_all(&count).instances, 0);
+        let invalid_reads = BUDGET_LAYOUTS.with(|n| n.get());
+        assert_eq!(invalid.in_all(&count).instances, 0);
+        assert_eq!(empty.in_all(&count).instances, 0);
+        BUDGET_LAYOUTS.with(|n| assert_eq!(n.get(), invalid_reads));
+        assert_eq!(r.in_all(&NestedCount::new(None)).instances, first.instances);
+        BUDGET_LAYOUTS.with(|n| assert!(n.get() > invalid_reads));
+        let nested = RepeatSpec::repeater(vec![Arc::new(Node::new(NodeId(31), NodeKind::Repeat(r.clone())))], sq(0.0, 0.0, 200.0));
+        let doc = Document::new(500.0, 500.0);
+        let with_doc = NestedCount::new(Some(&doc));
+        let cost = nested.in_all(&with_doc);
+        let reference = nested.in_all(&NestedCount::new(None));
+        assert_eq!((cost.instances, cost.copies), (reference.instances, reference.copies));
+        let reads = BUDGET_LAYOUTS.with(|n| n.get());
+        assert_eq!(nested.in_all(&with_doc).instances, cost.instances);
+        BUDGET_LAYOUTS.with(|n| assert_eq!(n.get(), reads));
+    }
+
+    #[test]
+    fn repeater_review_empty_placements_do_not_charge_an_outer_grid() {
+        for clipped in [false, true] {
+            let boundary = Arc::new(Node::new(
+                NodeId(20),
+                NodeKind::Compound { children: vec![sq(0.0, 0.0, 1.0), sq(99.0, 99.0, 1.0)], rule: craft_geom::FillRule::NonZero },
+            ));
+            let mut empty = RepeatSpec::repeater(vec![sq(0.0, 0.0, 10.0)], boundary);
+            let RepeatKind::Repeater(g) = &mut empty.kind else { panic!("a Repeater") };
+            g.extent_w = 1.0;
+            g.extent_h = 1.0;
+            g.space_x = 199.0;
+            g.space_y = 199.0;
+            g.clipped = clipped;
+            assert_eq!(empty.instances(None), 0, "no cell reaches either component");
+            let outer = RepeatSpec::repeater(vec![Arc::new(Node::new(NodeId(30), NodeKind::Repeat(empty)))], sq(0.0, 0.0, 200.0));
+            assert_eq!(outer.instances(None), 0);
+            assert_eq!(outer.in_all(&NestedCount::new(None)).instances, 0);
+        }
+    }
+
+    #[test]
+    fn repeater_review_clipped_source_without_area_has_no_budget() {
+        let clipped = Arc::new(Node::new(NodeId(20), NodeKind::Group { children: vec![sq(0.0, 0.0, 0.0), sq(0.0, 0.0, 10.0)], clip: true }));
+        let r = RepeatSpec::repeater(vec![clipped], sq(0.0, 0.0, 100.0));
+        assert_eq!(r.instances(None), 0);
+        assert_eq!(r.in_all(&NestedCount::new(None)).instances, 0);
+    }
+
+    #[test]
+    fn repeater_review_all_repeat_copy_groups_share_the_node_budget() {
+        let mut source = sq(0.0, 0.0, 10.0);
+        let NodeKind::Path { path, .. } = &mut Arc::make_mut(&mut source).kind else { panic!("a path") };
+        let corners = path.subpaths[0].anchors.clone();
+        path.subpaths[0].anchors = (0..48).map(|i| corners[i % corners.len()]).collect();
+        let per_copy = path.anchor_count() + 2; // The path node and its copy group.
+        let mut r = RepeatSpec::grid(vec![source], 0.0, 0.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut r.kind else { panic!("a grid") };
+        (*rows, *cols) = (500, 500);
+        let kept = r.instances(None);
+        assert!(kept > 0 && kept < 500 * 500);
+        assert!(kept * per_copy <= MAX_REPEAT_COPIES);
+        assert!(r.in_all(&NestedCount::new(None)).copies >= kept * per_copy);
+    }
+
+    #[test]
+    fn repeater_review_budget_counts_each_repeater_cell_group() {
+        let r = repeater(false);
+        let n = r.count();
+        let art = NestedCount::new(None).nodes(r.repeated()).copies;
+        let cost = r.in_all(&NestedCount::new(None));
+        assert!(cost.copies >= n * (art + 1));
+    }
+
+    #[test]
+    fn a_repeaters_visual_bounds_exclude_its_boundary_stroke() {
+        let stroke = Paint::solid(vectorcraft_color::Color::BLACK);
+        for clipped in [false, true] {
+            let mut r = repeater(clipped);
+            Arc::make_mut(&mut r.source[0]).appearance = Appearance::basic(Paint::None, stroke.clone(), 2.0).into();
+            let last = r.source.len() - 1;
+            Arc::make_mut(&mut r.source[last]).appearance = Appearance::basic(Paint::None, stroke.clone(), 80.0).into();
+            let n = Node::new(NodeId(3), NodeKind::Repeat(r.clone()));
+            let with_boundary_stroke = n.visual_bounds().unwrap();
+            let geometric = n.geometric_bounds().unwrap();
+            assert!(with_boundary_stroke.width() > geometric.width(), "the shape's stroke still counts");
+            Arc::make_mut(&mut r.source[last]).appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+            let unpainted = Node::new(NodeId(3), NodeKind::Repeat(r));
+            assert_eq!(Some(with_boundary_stroke), unpainted.visual_bounds(), "the boundary's stroke does not count");
+        }
+    }
+
+    #[test]
+    fn a_repeater_scales_and_turns_with_its_transform() {
+        let mut r = repeater(true);
+        r.transform(Affine::rotate(30f64.to_radians()) * Affine::scale(2.0), false);
+        let RepeatKind::Repeater(g) = &r.kind else { panic!("a repeater") };
+        assert!((g.extent_w - 20.0).abs() < 1e-9 && (g.space_x - 5.0).abs() < 1e-9);
+        assert!((g.angle - 30.0).abs() < 1e-9, "{}", g.angle);
+        assert_eq!(r.boundary().and_then(|b| b.geometric_bounds()).map(|b| b.width() > 150.0), Some(true));
+    }
+
+    /// Turning a whole Repeater turns each copy once: the copies are those of the Repeater before,
+    /// turned.
+    #[test]
+    fn turning_a_repeater_turns_its_copies_as_expanding_first_would() {
+        let about = |m: Affine| Affine::translate((50.0, 50.0)) * m * Affine::translate((-50.0, -50.0));
+        // Turns and reflections at different grid angles, and a stretch along the grid's axes.
+        for (angle, m) in [
+            (10.0, about(Affine::rotate(25f64.to_radians()))),
+            (0.0, about(Affine::scale_non_uniform(2.0, 0.5))),
+            (0.0, about(Affine::scale_non_uniform(-1.0, 1.0))),
+            (0.0, about(Affine::scale_non_uniform(1.0, -1.0))),
+            (10.0, about(Affine::scale_non_uniform(1.0, -1.0))),
+        ] {
+            for fixed_tile_count in [false, true] {
+                transformed_copies_match(angle, m, fixed_tile_count);
+            }
+        }
+    }
+
+    fn transformed_copies_match(angle: f64, m: Affine, fixed_tile_count: bool) {
+        let mut r = repeater(false);
+        r.source.insert(1, sq(12.0, 2.0, 3.0));
+        if let RepeatKind::Repeater(g) = &mut r.kind {
+            g.flips.rows_horizontal = true;
+            g.flips.columns_vertical = true;
+            g.angle = angle;
+            g.fixed_tile_count = fixed_tile_count;
+            (g.shift_x, g.shift_y) = (25.0, 35.0);
+            // Fixed grids have four rows and columns at zero degrees, covering even-count parity.
+            // Otherwise 13 point steps keep every cell center clear of the boundary's edges.
+            let space = if fixed_tile_count { 15.0 } else { 3.0 };
+            (g.space_x, g.space_y) = (space, space);
+        }
+        let before: Vec<Node> = r.expand(None);
+        let mut turned = r.clone();
+        turned.transform(m, false);
+        let after = turned.expand(None);
+        assert_eq!(before.len(), after.len());
+        assert!(before.len() > 4);
+        // Compare the placed geometry as well as the paint order checked by the overlapping-copy test.
+        let mut remaining = after;
+        for b in &before {
+            let mut b = b.clone();
+            b.transform(m, false);
+            let pb = b.geometric_bounds().unwrap();
+            let at = remaining.iter().position(|a| a.geometric_bounds().unwrap().center().distance(pb.center()) < 1e-6);
+            let a = remaining.swap_remove(at.expect("a copy at the transformed center"));
+            let pa = a.geometric_bounds().unwrap();
+            for (x, y) in [(pb.x0, pa.x0), (pb.y0, pa.y0), (pb.x1, pa.x1), (pb.y1, pa.y1)] {
+                assert!((x - y).abs() < 1e-6, "{pb:?} {pa:?}");
+            }
+            // Asymmetric source art also checks the source reflection and alternate flips.
+            for (b, a) in b.children().unwrap().iter().zip(a.children().unwrap()) {
+                let (pb, pa) = (b.geometric_bounds().unwrap(), a.geometric_bounds().unwrap());
+                for (x, y) in [(pb.x0, pa.x0), (pb.y0, pa.y0), (pb.x1, pa.x1), (pb.y1, pa.y1)] {
+                    assert!((x - y).abs() < 1e-6, "{pb:?} {pa:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeater_layout_reuses_supplied_source_bounds_in_the_identity_frame() {
+        let r = repeater(false);
+        // A caller has already measured the source. The layout must use that measurement,
+        // including its center and fit, rather than reading the source nodes again.
+        let source = Rect::new(20.0, 30.0, 60.0, 50.0);
+        let RepeatKind::Repeater(grid) = &r.kind else { panic!("a repeater") };
+        let (path, rule, _) = crate::blend::node_path(r.boundary().unwrap()).unwrap();
+        let expected = crate::repeater::repeater_transforms(grid, source, &path.to_bezpath(), rule);
+        assert!(!expected.is_empty());
+        assert_eq!(r.laid_out(Some(source)), expected);
+        assert_eq!(r.transforms_from(None, Some(source)), expected);
+        assert!(r.laid_out(None).is_empty());
+    }
+
+    #[test]
+    fn nested_repeaters_lay_out_each_source_once() {
+        let mut source = sq(0.0, 0.0, 10.0);
+        for depth in 1..=6 {
+            let r = RepeatSpec {
+                kind: RepeatKind::Repeater(Box::new(RepeaterGrid {
+                    extent_w: 10.0,
+                    extent_h: 10.0,
+                    space_x: 0.0,
+                    space_y: 0.0,
+                    fixed_tile_count: true,
+                    ..RepeaterGrid::for_source(Rect::new(0.0, 0.0, 10.0, 10.0))
+                })),
+                source: vec![source, sq(0.0, 0.0, 20.0)],
+            };
+            SOURCE_LAYOUTS.with(|n| n.set(0));
+            assert_eq!(r.in_all(&NestedCount::new(None)).instances, 4usize.pow(depth));
+            SOURCE_LAYOUTS.with(|n| assert_eq!(n.get(), depth as usize, "budget counts share each nested layout"));
+            SOURCE_LAYOUTS.with(|n| n.set(0));
+            assert_eq!(r.instances(None), 4);
+            SOURCE_LAYOUTS.with(|n| assert_eq!(n.get(), depth as usize));
+            SOURCE_LAYOUTS.with(|n| n.set(0));
+            assert_eq!(r.bounds(None), Some(Rect::new(0.0, 0.0, 20.0, 20.0)));
+            SOURCE_LAYOUTS.with(|n| assert_eq!(n.get(), depth as usize));
+            source = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(r)));
+        }
+
+        let mut source = sq(0.0, 0.0, 10.0);
+        for depth in 1..=6 {
+            let r = RepeatSpec {
+                kind: RepeatKind::Repeater(Box::new(RepeaterGrid {
+                    angle: depth as f64 * 7.0,
+                    extent_w: 10.0,
+                    extent_h: 10.0,
+                    space_x: 0.0,
+                    space_y: 0.0,
+                    fixed_tile_count: true,
+                    ..RepeaterGrid::for_source(Rect::new(0.0, 0.0, 10.0, 10.0))
+                })),
+                source: vec![source, sq(0.0, 0.0, 20.0)],
+            };
+            SOURCE_LAYOUTS.with(|n| n.set(0));
+            assert!(r.instances(None) > 0);
+            SOURCE_LAYOUTS.with(|n| assert_eq!(n.get(), depth as usize));
+            SOURCE_LAYOUTS.with(|n| n.set(0));
+            assert!(r.bounds(None).is_some());
+            SOURCE_LAYOUTS.with(|n| assert_eq!(n.get(), depth as usize));
+            // A group also checks for live Repeats below the repeated node itself.
+            let repeat = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(r)));
+            source = Arc::new(Node::group(NodeId(4), vec![repeat]));
+        }
+    }
+
+    #[test]
+    fn repeater_review_unclipped_nested_layout_work_is_linear() {
+        for wrapper in 0..4 {
+            for rotated in [false, true] {
+                let mut source = sq(0.0, 0.0, 10.0);
+                for depth in 1..=5 {
+                    let r = RepeatSpec {
+                        kind: RepeatKind::Repeater(Box::new(RepeaterGrid {
+                            clipped: false,
+                            angle: if rotated { depth as f64 * 7.0 } else { 0.0 },
+                            extent_w: 10.0,
+                            extent_h: 10.0,
+                            space_x: 0.0,
+                            space_y: 0.0,
+                            fixed_tile_count: true,
+                            ..RepeaterGrid::for_source(Rect::new(0.0, 0.0, 10.0, 10.0))
+                        })),
+                        source: vec![source, sq(0.0, 0.0, 20.0)],
+                    };
+                    for entry in 0..4 {
+                        SOURCE_LAYOUTS.with(|n| n.set(0));
+                        BUDGET_LAYOUTS.with(|n| n.set(0));
+                        match entry {
+                            0 => assert!(r.bounds(None).is_some()),
+                            1 => assert!(r.in_all(&NestedCount::new(None)).instances > 0),
+                            2 => assert!(Node::new(NodeId(7), NodeKind::Repeat(r.clone())).geometric_bounds().is_some()),
+                            _ => {
+                                let doc = Document::new(100.0, 100.0);
+                                assert!(!r.transforms(Some(&doc)).is_empty());
+                            }
+                        }
+                        let layouts = SOURCE_LAYOUTS.with(|n| n.get()) + BUDGET_LAYOUTS.with(|n| n.get());
+                        let limit = if entry == 3 { 3 * depth } else { 2 * depth };
+                        assert!(layouts <= limit, "wrapper={wrapper}, depth={depth}, rotated={rotated}, entry={entry}: {layouts} layouts");
+                    }
+                    let children = vec![Arc::new(Node::new(NodeId(3), NodeKind::Repeat(r)))];
+                    let kind = match wrapper {
+                        0 => NodeKind::Group { children, clip: false },
+                        1 => NodeKind::Blend { children, spec: Box::default() },
+                        2 => NodeKind::Compound { children, rule: craft_geom::FillRule::NonZero },
+                        _ => NodeKind::Intertwine { children },
+                    };
+                    source = Arc::new(Node::new(NodeId(4), kind));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeater_review_blend_spine_and_empty_layouts_share_memo() {
+        for state in 0..3 {
+            let mut inner = repeater(false);
+            if state == 1 {
+                inner.source[0] = sq(0.0, 0.0, 0.0);
+            } else if state == 2 {
+                let RepeatKind::Repeater(g) = &mut inner.kind else { panic!("repeater") };
+                g.extent_w = f64::NAN;
+            }
+            for with_spine in [false, true] {
+                let spine = with_spine.then(|| shapes::rectangle(Rect::new(-200.0, -100.0, 200.0, 100.0)));
+                let blend = Arc::new(Node::new(
+                    NodeId(50),
+                    NodeKind::Blend {
+                        children: vec![Arc::new(Node::new(NodeId(51), NodeKind::Repeat(inner.clone())))],
+                        spec: Box::new(crate::live::BlendSpec { spine: spine.clone(), ..Default::default() }),
+                    },
+                ));
+                let outer = RepeatSpec::repeater(vec![blend.clone()], sq(0.0, 0.0, 500.0));
+                let count = NestedCount::new(None);
+                SOURCE_LAYOUTS.with(|n| n.set(0));
+                let (bounds, interrupted) = outer.budget_source_bounds(&count);
+                assert!(!interrupted);
+                let grid = RepeaterGrid { angle: 23.0, ..RepeaterGrid::for_source(Rect::new(0.0, 0.0, 10.0, 10.0)) };
+                let frame_bounds = outer.source_in_frame(&grid, bounds, &count).unwrap();
+                let cost = count.nodes(outer.repeated());
+                SOURCE_LAYOUTS.with(|n| assert_eq!(n.get(), 1, "state={state}, spine={with_spine}"));
+                assert_eq!(bounds, blend.geometric_bounds());
+                assert_eq!(bounds.is_some(), state == 0 || with_spine);
+                assert_eq!(cost.instances > 0, state == 0);
+                if let Some(mut spine) = spine {
+                    spine.transform(grid.source_frame());
+                    assert!(frame_bounds.unwrap().contains_rect(spine.bounds().unwrap()));
+                } else {
+                    assert_eq!(frame_bounds.is_some(), state == 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeater_review_document_budget_can_restore_placements() {
+        let mut doc = Document::new(1000.0, 1000.0);
+        let mut art = RepeatSpec::grid(vec![sq(0.0, 0.0, 1.0)], 0.0, 0.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut art.kind else { panic!("grid") };
+        *rows = 500;
+        *cols = 500;
+        doc.symbols.push(crate::Symbol { dynamic: false, name: "busy".into(), art: Arc::new(Node::new(NodeId(40), NodeKind::Repeat(art))) });
+        let symbol = Arc::new(Node::new(NodeId(41), NodeKind::SymbolInstance { symbol: "busy".into(), xf: Affine::IDENTITY }));
+        for clipped in [false, true] {
+            let mut inner = repeater(clipped);
+            inner.source = vec![symbol.clone(), symbol.clone(), sq(0.0, 0.0, 100.0)];
+            assert!(inner.instances(None) > 0);
+            assert_eq!(inner.instances(Some(&doc)), 0);
+            let source = vec![Arc::new(Node::new(NodeId(42), NodeKind::Repeat(inner))), sq(0.0, 0.0, 10.0)];
+            let mut grid = RepeatSpec::grid(source.clone(), 0.0, 0.0);
+            let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("grid") };
+            *rows = 100;
+            *cols = 100;
+            let mut fill = RepeatSpec::repeater(source, sq(0.0, 0.0, 1000.0));
+            let RepeatKind::Repeater(g) = &mut fill.kind else { panic!("repeater") };
+            g.clipped = false;
+            g.extent_w = 10.0;
+            g.extent_h = 10.0;
+            g.space_x = 0.0;
+            g.space_y = 0.0;
+            for outer in [grid, fill] {
+                let placements = outer.transforms(Some(&doc));
+                assert!(placements.len() > outer.transforms(None).len());
+                assert_eq!(placements.len(), outer.instances(Some(&doc)));
+                assert_eq!(placements.len(), outer.in_all(&NestedCount::new(Some(&doc))).instances);
+                assert_eq!(placements.len(), outer.expand(Some(&doc)).len());
+                assert!(outer.bounds(Some(&doc)).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn repeater_review_unclipped_nested_frame_and_empty_cache() {
+        let mut inner = repeater(false);
+        let RepeatKind::Repeater(g) = &mut inner.kind else { panic!("repeater") };
+        // Keep cell centers clear of the boundary edges, as in the transform regression above.
+        g.space_x = 3.0;
+        g.space_y = 3.0;
+        let mut outer = RepeatSpec::repeater(vec![Arc::new(Node::new(NodeId(30), NodeKind::Repeat(inner)))], sq(0.0, 0.0, 200.0));
+        let RepeatKind::Repeater(g) = &outer.kind else { panic!("repeater") };
+        let before = outer.repeater_source(g, outer.source_bounds()).unwrap();
+        outer.transform(Affine::rotate(std::f64::consts::FRAC_PI_4), false);
+        let RepeatKind::Repeater(g) = &outer.kind else { panic!("repeater") };
+        let after = outer.repeater_source(g, outer.source_bounds()).unwrap();
+        assert!((before.width() - after.width()).abs() < 1e-8, "{before:?} {after:?}");
+        assert!((before.height() - after.height()).abs() < 1e-8, "{before:?} {after:?}");
+
+        for invalid in [false, true] {
+            let mut empty = repeater(false);
+            if invalid {
+                let RepeatKind::Repeater(g) = &mut empty.kind else { panic!("repeater") };
+                g.extent_w = f64::NAN;
+            } else {
+                empty.source[0] = sq(0.0, 0.0, 0.0);
+            }
+            let count = NestedCount::new(None);
+            assert_eq!(empty.measured_layout(&count).placement_count, 0);
+            assert_eq!(empty.measured_layout(&count).bounds, None);
+            SOURCE_LAYOUTS.with(|n| n.set(0));
+            assert_eq!(empty.measured_layout(&count).placement_count, 0);
+            assert_eq!(empty.in_all(&count).instances, 0);
+            SOURCE_LAYOUTS.with(|n| assert_eq!(n.get(), 0, "empty and failed layouts stay cached"));
+        }
+    }
+
+    #[test]
+    fn a_repeater_round_trips_through_json() {
+        let n = Node::new(NodeId(5), NodeKind::Repeat(repeater(true)));
+        let s = serde_json::to_string(&n).unwrap();
+        assert!(s.contains(r#""type":"repeater""#), "{s}");
+        assert_eq!(serde_json::from_str::<Node>(&s).unwrap(), n);
+    }
+
+    #[test]
+    fn a_repeater_without_a_path_boundary_draws_nothing() {
+        let mut r = repeater(true);
+        let last = r.source.len() - 1;
+        r.source[last] = Arc::new(Node::group(NodeId(3), vec![sq(0.0, 0.0, 100.0)]));
+        assert!(r.expand(None).is_empty());
+        assert_eq!(r.instances(None), 0);
+        assert_eq!(r.bounds(None), None);
+    }
+    #[test]
+    fn copies_move_unlinked_and_linked_masks() {
+        for linked in [false, true] {
+            let mut r = repeater(false);
+            let source = Arc::make_mut(&mut r.source[0]);
+            let mut mask = crate::OpacityMask::new(source.clone(), true);
+            mask.linked = linked;
+            source.extras_mut().mask = Some(Box::new(mask));
+            let copies = r.expand(None);
+            assert!(copies.len() > 1);
+            for copy in copies {
+                let n = &copy.children().unwrap()[0];
+                let mask = n.extras().mask.as_ref().unwrap();
+                assert_eq!(mask.linked, linked);
+                assert_eq!(mask.art.geometric_bounds(), n.geometric_bounds());
+            }
+        }
+    }
+
+    #[test]
+    fn sampled_color_replaces_type_path_paints() {
+        use crate::{CharStyle, TextKind, TextObject};
+
+        let original = Paint::solid(vectorcraft_color::Color::BLACK);
+        let sampled = Paint::solid(vectorcraft_color::Color::WHITE);
+        let frame = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+        let mut text = TextObject::point(Point::ZERO, "Type", CharStyle::default());
+        text.kind = TextKind::Area { frame };
+        text.type_path_paint = Some(Box::new(Appearance::basic(original.clone(), Paint::None, 0.0)));
+        let source = Node::new(NodeId(5), NodeKind::Text(Box::new(text)));
+        let mut copy = source.clone();
+        color_repeat_copy(&mut copy, &sampled);
+
+        let path = copy.type_path_shape().unwrap();
+        assert_eq!(path.appearance.fill_paint(), sampled);
+        assert!(path.appearance.stroke_paint().is_none());
+        assert_eq!(source.type_path_shape().unwrap().appearance.fill_paint(), original);
+    }
+
+    #[test]
+    fn colorizes_resolved_gradient_symbol() {
+        let mut doc = Document::new(100.0, 100.0);
+        let mut art = (*sq(0.0, 0.0, 10.0)).clone();
+        art.appearance.set_fill(Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default()))));
+        doc.symbols.push(crate::Symbol { name: "Tone".into(), art: Arc::new(art.clone()), dynamic: false });
+        let mut instance = Node::new(NodeId(99), NodeKind::SymbolInstance { symbol: "Tone".into(), xf: Affine::IDENTITY });
+        let paint = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        instance.appearance.set_fill(paint.clone());
+        let ordinary = crate::symbol_overrides::instance_art(&art, &instance);
+        assert!(matches!(ordinary.appearance.fill_paint(), Paint::Gradient(_)));
+        instance.appearance.set_fill(Paint::None);
+        color_repeat_copy(&mut instance, &paint);
+        assert!(crate::swatches::node_paints(&instance).any(|p| p == &paint));
+        let mut repainted = instance.clone();
+        let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+        for p in crate::swatches::node_paints_mut(&mut repainted) {
+            if *p == paint {
+                *p = green.clone();
+            }
+        }
+        assert_eq!(crate::symbol_overrides::instance_art(&art, &repainted).appearance.fill_paint(), green);
+        crate::inks::visit_node_colors(&mut repainted, &mut |color, _, _, _| *color = Color::BLACK);
+        assert_eq!(crate::symbol_overrides::instance_art(&art, &repainted).appearance.fill_paint(), Paint::solid(Color::BLACK));
+        let placed = crate::symbol_overrides::instance_art(&art, &instance);
+        assert_eq!(placed.appearance.fill_paint(), paint);
+        // Generated symbol colors survive saving expanded copies.
+        let reopened: Node = serde_json::from_value(serde_json::to_value(&instance).unwrap()).unwrap();
+        assert_eq!(crate::symbol_overrides::instance_art(&art, &reopened).appearance.fill_paint(), paint);
+        let mut nested = Node::group(NodeId(100), vec![Arc::new(instance.clone())]);
+        color_repeat_copy(&mut nested, &paint);
+        assert_eq!(nested.children().unwrap()[0].extras().repeater_color.as_deref(), Some(&paint));
+        assert!(matches!(doc.symbols[0].art.appearance.fill_paint(), Paint::Gradient(_)));
+    }
+
+    #[test]
+    fn sampled_symbol_stroke_updates_its_retained_plate_paint() {
+        let mut instance = Node::new(NodeId(99), NodeKind::SymbolInstance { symbol: "Tone".into(), xf: Affine::IDENTITY });
+        let sampled = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        color_repeat_copy(&mut instance, &sampled);
+        let original_plate = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        for (visible, paint, retained, expected) in [
+            (true, Paint::solid(Color::BLACK), Some(&original_plate), Some(&sampled)),
+            (true, Paint::solid(Color::BLACK), None, None),
+            (false, Paint::solid(Color::BLACK), Some(&original_plate), Some(&original_plate)),
+            (true, Paint::None, Some(&original_plate), Some(&original_plate)),
+        ] {
+            let mut art = (*sq(0.0, 0.0, 10.0)).clone();
+            let mut stroke = crate::StrokeLayer::new(paint.clone(), 1.0);
+            stroke.brush = Some("Pen".into());
+            stroke.visible = visible;
+            stroke.plate_source = retained.cloned().map(Box::new);
+            art.appearance.items.push(AppearanceItem::Stroke(stroke));
+
+            let placed = crate::symbol_overrides::instance_art(&art, &instance);
+            let AppearanceItem::Stroke(stroke) = placed.appearance.items.last().unwrap() else { panic!("expected sampled stroke") };
+            assert_eq!(stroke.plate_source.as_deref(), expected);
+            if paint.is_none() {
+                assert!(stroke.paint.is_none());
+            } else if visible {
+                assert_eq!(stroke.paint, sampled);
+            }
+        }
+    }
+
+    /// On a print plate, a sampled symbol's brushed strokes keep the sampled paint from before the
+    /// plate separated it, and so do the symbols nested in its art.
+    #[test]
+    fn plate_separated_sampled_symbol_keeps_its_source_paint_for_brushes() {
+        let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        let coverage = Paint::solid(Color::Gray { k: 0.0 });
+        let mut instance = Node::new(NodeId(99), NodeKind::SymbolInstance { symbol: "Tone".into(), xf: Affine::IDENTITY });
+        instance.extras_mut().repeater_color = Some(Box::new(coverage.clone()));
+        instance.extras_mut().plate_repeater_color = Some(Box::new(cyan.clone()));
+        let mut stroked = (*sq(0.0, 0.0, 10.0)).clone();
+        let mut stroke = crate::StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        stroke.brush = Some("Pen".into());
+        stroke.plate_source = Some(Box::new(Paint::solid(Color::BLACK)));
+        stroked.appearance.items.push(AppearanceItem::Stroke(stroke));
+        let nested = Node::new(NodeId(98), NodeKind::SymbolInstance { symbol: "Inner".into(), xf: Affine::IDENTITY });
+        let art = Node::group(NodeId(97), vec![Arc::new(stroked), Arc::new(nested)]);
+
+        let placed = crate::symbol_overrides::instance_art(&art, &instance);
+        let children = placed.children().unwrap_or_else(|| panic!("the art stays a group"));
+        let AppearanceItem::Stroke(stroke) = children[0].appearance.items.last().unwrap() else { panic!("expected the brushed stroke") };
+        assert_eq!(stroke.paint, coverage);
+        assert_eq!(stroke.plate_source.as_deref(), Some(&cyan));
+        assert_eq!(children[1].extras().repeater_color.as_deref(), Some(&coverage));
+        assert_eq!(children[1].extras().plate_repeater_color.as_deref(), Some(&cyan));
+    }
+
+    #[test]
+    fn tone_rotation_follows_uneven_stretch() {
+        let mut r = repeater(false);
+        if let RepeatKind::Repeater(g) = &mut r.kind {
+            g.backdrop.rotate_by_tone = true;
+            g.backdrop.tone_rotation = 90.0;
+            g.backdrop.sample = Some(Arc::new(crate::repeater::BackdropSample::new(1, 1, Affine::scale(100.0), vec![[0; 3]]).unwrap()));
+        }
+        let stretch = Affine::scale_non_uniform(2.0, 1.0);
+        let mut expected = r.expand(None);
+        for copy in &mut expected {
+            copy.transform(stretch, false);
+        }
+        r.transform(stretch, false);
+        r = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
+        let actual = r.expand(None);
+        assert_eq!(actual.len(), expected.len());
+        for (a, b) in actual.iter().zip(expected) {
+            let (a, b) = (a.geometric_bounds().unwrap(), b.geometric_bounds().unwrap());
+            assert!(a.origin().distance(b.origin()) < 1e-6 && (a.size().to_vec2() - b.size().to_vec2()).hypot() < 1e-6, "{a:?} {b:?}");
+        }
+    }
+}
