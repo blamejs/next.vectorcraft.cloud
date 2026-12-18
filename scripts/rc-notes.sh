@@ -239,7 +239,8 @@ done
 
 # The notes. Lengths are counted in bytes, which is never less than the count in characters.
 heading="## What's Changed"
-# The titles come escaped by jq's @tsv (\\, \t, \n and \r) and are unescaped here.
+# The titles come escaped by jq's @tsv (\\, \t, \n and \r). A backslash is unescaped; a tab, line feed or
+# carriage return becomes a space, so each title stays on its own list line and cannot add lines to the notes.
 awk -F '\t' -v repo="$upstream" '
   function unescape(s,   out, i, c) {
     out = ""
@@ -247,7 +248,7 @@ awk -F '\t' -v repo="$upstream" '
       c = substr(s, i, 1)
       if (c == "\\" && i < length(s)) {
         c = substr(s, ++i, 1)
-        if (c == "t") c = "\t"; else if (c == "n") c = "\n"; else if (c == "r") c = "\r"
+        if (c == "t" || c == "n" || c == "r") c = " "
       }
       out = out c
     }
