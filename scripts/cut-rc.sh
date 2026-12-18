@@ -25,8 +25,9 @@
 # GITHUB_TOKEN may not push workflow files.
 #
 # The pushed commit has no parent. Its tree is VectorCraft's tree at the commit, plus
-# .github/workflows/rc-release.yml from HEAD and RC-SOURCE.txt, which names the VectorCraft commit,
-# the version and the craft-fonts commit pinned in VectorCraft's release.yml. VectorCraft's
+# .github/workflows/rc-release.yml and scripts/rc-notes.sh from HEAD and RC-SOURCE.txt, which names
+# the VectorCraft commit, the version and the craft-fonts commit pinned in VectorCraft's release.yml.
+# The script stops when VectorCraft's tree already has scripts/rc-notes.sh. VectorCraft's
 # workflows are removed (its release.yml also runs on pushes to `release`), except the ones its
 # Rust code reads at compile time (xtask reads ci.yml). The script stops when one of those could
 # start a run here: when its `on:` block names release, rc-dry-run or workflow_run, or has a push
@@ -44,7 +45,7 @@ while [[ $# -gt 0 ]]; do
     --version)
       [[ $# -ge 2 ]] || { echo "--version needs a value" >&2; exit 2; }
       base_version=$2; shift 2 ;;
-    -h | --help) sed -n '2,33p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,34p' "$0"; exit 0 ;;
     -*) echo "unknown option $1" >&2; exit 2 ;;
     *) break ;;
   esac
@@ -61,7 +62,9 @@ case $(git remote get-url origin) in
   *) echo "the origin remote is not $repo" >&2; exit 1 ;;
 esac
 workflow=.github/workflows/rc-release.yml
+notes_script=scripts/rc-notes.sh
 git cat-file -e "HEAD:$workflow" 2>/dev/null || { echo "HEAD has no $workflow" >&2; exit 1; }
+git cat-file -e "HEAD:$notes_script" 2>/dev/null || { echo "HEAD has no $notes_script" >&2; exit 1; }
 
 # The VectorCraft commit.
 sha=$(gh api "repos/$upstream/commits/$ref" --jq .sha)
@@ -69,6 +72,10 @@ sha=$(gh api "repos/$upstream/commits/$ref" --jq .sha)
 echo "VectorCraft $ref is $sha"
 git fetch --quiet --no-tags --depth 1 "https://github.com/$upstream.git" "$sha"
 git cat-file -e "$sha^{commit}"
+if git cat-file -e "$sha:$notes_script" 2>/dev/null; then
+  echo "VectorCraft's tree at $sha has $notes_script, which this script adds" >&2
+  exit 1
+fi
 
 # The craft-fonts commit that VectorCraft's own release workflow builds with.
 fonts=$(git show "$sha:.github/workflows/release.yml" | grep -oE 'craft-fonts-ref:[[:space:]]*[0-9a-f]{40}' | grep -oE '[0-9a-f]{40}' | head -n 1 || true)
@@ -176,7 +183,8 @@ done < <(
     | sed -E 's#.*(\.github/workflows/[^"]+)"$#\1#' | sort -u || true
 )
 
-# The tree: VectorCraft's, without the other workflows, with rc-release.yml and RC-SOURCE.txt.
+# The tree: VectorCraft's, without the other workflows, with rc-release.yml, rc-notes.sh and
+# RC-SOURCE.txt.
 index=$(mktemp)
 trap 'rm -f "$index"' EXIT
 export GIT_INDEX_FILE=$index
@@ -187,8 +195,10 @@ for path in "${kept[@]}"; do
   git update-index --add --cacheinfo "100644,$(git rev-parse "$sha:$path"),$path"
 done
 workflow_blob=$(git rev-parse "HEAD:$workflow")
+notes_blob=$(git rev-parse "HEAD:$notes_script")
 source_blob=$(printf 'vectorcraft=%s\nversion=%s\ncraft-fonts-ref=%s\n' "$sha" "$version" "$fonts" | git hash-object -w --stdin)
 git update-index --add --cacheinfo "100644,$workflow_blob,$workflow"
+git update-index --add --cacheinfo "100755,$notes_blob,$notes_script"
 git update-index --add --cacheinfo "100644,$source_blob,RC-SOURCE.txt"
 tree=$(git write-tree)
 unset GIT_INDEX_FILE
