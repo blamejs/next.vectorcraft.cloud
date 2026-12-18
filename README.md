@@ -75,8 +75,8 @@ one named in that release's `RC-SOURCE.txt`) and the new tag would sort above th
 tag. To cut such a commit, give `--version` and an rc number that sort below the latest release.
 
 The script pushes a commit with no parent to the `release` branch: VectorCraft's tree at that
-commit, plus `.github/workflows/rc-release.yml` from the checked-out commit and `RC-SOURCE.txt`,
-which names the VectorCraft commit, the version and the craft-fonts commit pinned in VectorCraft's
+commit, plus `.github/workflows/rc-release.yml` and `scripts/rc-notes.sh` from the checked-out
+commit and `RC-SOURCE.txt`, which names the VectorCraft commit, the version and the craft-fonts commit pinned in VectorCraft's
 `release.yml`. VectorCraft's own workflows are removed, except the ones its Rust code reads at
 compile time (`ci.yml`, which xtask reads). The script stops before pushing when one of those could
 start a run in this repository: when its `on:` block names `release`, `rc-dry-run` or
@@ -89,6 +89,10 @@ adds the signatures to `SHA256SUMS.txt`. When every
 signature and checksum verifies, the `publish` job publishes the draft as a regular release. The
 job keeps the current latest release if the candidate's tag sorts below the latest release's tag
 or the candidate's VectorCraft commit is older than the latest release's commit.
+The release notes name the VectorCraft commit and the signing key, then list the VectorCraft pull
+requests merged since the previous VectorCraft release, its new contributors and a link to the full
+comparison, as GitHub's generated release notes for VectorCraft do. `scripts/rc-notes.sh
+<vectorcraft-commit> <version> [<previous-tag>]` prints that list.
 Flatpak OCI images are built but not pushed to any
 registry. The About window's build commit is the commit on `release`, and
 `RC-SOURCE.txt` in that commit names the VectorCraft commit.

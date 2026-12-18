@@ -3,8 +3,8 @@ name: Release candidate
 # Builds every VectorCraft release file from the commit named in RC-SOURCE.txt through the suite's
 # shared release workflow, with the inputs of VectorCraft's own release.yml, and publishes the
 # result as the latest release v<version> of this repository, titled as a release candidate. scripts/cut-rc.sh writes the tree this runs
-# on (VectorCraft's tree, the workflows its Rust code reads at compile time, this file and
-# RC-SOURCE.txt) and pushes it, which starts this workflow.
+# on (VectorCraft's tree, the workflows its Rust code reads at compile time, this file,
+# scripts/rc-notes.sh and RC-SOURCE.txt) and pushes it, which starts this workflow.
 #
 # - A push to `release` builds, signs and publishes the candidate. Only the jobs that run for that
 #   push get the signing secrets of the `release` environment.
@@ -322,7 +322,10 @@ jobs:
   # Publishes the draft as a full release, not a prerelease, and marks it the latest release unless a
   # newer candidate already is, so that the repository's home page lists it under Releases, once every signature and checksum verifies with the public key in
   # release-signing-key.asc. The title names it a release candidate. When a check fails, the
-  # release stays a draft. The job checks out no code and holds no private key.
+  # release stays a draft. The notes list the VectorCraft pull requests merged since the previous
+  # VectorCraft release, as GitHub's generated release notes do, or leave that list out with a
+  # warning when it cannot be read. The job checks out only
+  # scripts/rc-notes.sh, which writes that list, and holds no private key.
   publish:
     name: Publish the release candidate
     needs: [source, release, checksums]
@@ -331,7 +334,7 @@ jobs:
       && needs.source.result == 'success' && needs.release.result == 'success'
       && needs.checksums.result == 'success' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 50
     environment: release
     permissions:
       contents: write
@@ -351,6 +354,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends rpm
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # Without the script, the notes leave out the pull request list.
+        continue-on-error: true
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/rc-notes.sh
+          sparse-checkout-cone-mode: false
       - name: Download the draft release
         run: |
           set -euo pipefail
@@ -414,7 +424,26 @@ jobs:
             # shellcheck disable=SC2086 # one argument per member name
             ar p "$f" $members | gpgv --quiet --keyring "$pubkey" <(ar p "$f" _gpgorigin) - || fail "$f: _gpgorigin does not verify"
           done
+      - name: List the VectorCraft pull requests for the release notes
+        id: notes
+        # When this step fails or runs out of time, the release is published without the list.
+        continue-on-error: true
+        timeout-minutes: 17
+        run: |
+          set -euo pipefail
+          # 124,500 characters leave room for the lines the next step puts above the list, within
+          # GitHub's limit of 125,000 characters for a release body. On 2026-12-18 the script took
+          # 27 seconds on a runner for the 0.27.0-rc.5 commit.
+          for try in 1 2 3; do
+            if RC_NOTES_LIMIT=124500 timeout 300 bash scripts/rc-notes.sh "$SOURCE" "$VERSION" >"$RUNNER_TEMP/changes.md"; then
+              exit 0
+            fi
+            [ "$try" = 3 ] || sleep $((try * 30))
+          done
+          exit 1
       - name: Publish the release candidate as the latest release
+        env:
+          NOTES: ${{ steps.notes.outcome }}
         run: |
           set -euo pipefail
           notes="$RUNNER_TEMP/notes.md"
@@ -423,6 +452,11 @@ jobs:
             echo
             echo "Verify a download with release-signing-key.asc (fingerprint \`$RELEASE_KEY_FINGERPRINT\`) and SHA256SUMS.txt.asc or SHA3-512SUMS.txt.asc."
           } >"$notes"
+          if [ "$NOTES" = success ]; then
+            { echo; cat "$RUNNER_TEMP/changes.md"; } >>"$notes"
+          else
+            echo "::warning::The release notes of $TAG do not list the VectorCraft pull requests: scripts/rc-notes.sh did not finish."
+          fi
           # A rerun of an older candidate leaves a newer latest release in place. The request returns
           # HTTP 404 when the repository has no latest release yet; any other failure stops the step.
           err="$RUNNER_TEMP/latest.err"
