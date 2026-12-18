@@ -22,6 +22,11 @@
 #   therefore credit fewer new contributors, as GitHub's do.
 # - A comparison of more than 5,000 commits lists only the pull requests of its first 5,000, with
 #   no mark in the notes.
+# Unlike GitHub's notes, each listed pull request whose body lists the pull requests it lands (a line
+# "Lands N approved pull request(s) together." followed by one
+# - [vectorcraft#N](https://github.com/storytold/vectorcraft/pull/N) line each) is followed by an
+# indented "lands:" line for each of them, with its title, author and link. A landed number that is
+# not a pull request gets the link only, and a warning.
 # The list ends early, with a line that says so, when the notes would pass GitHub's limit of
 # 125,000 characters for a release body, or RC_NOTES_LIMIT characters when that is set.
 #
@@ -174,8 +179,105 @@ list_merged "$started" || { echo "could not list the merged pull requests of $up
 # The pull requests whose merge commit is in the comparison, by merge time and number.
 # The second pass's copy of a pull request replaces the first's.
 awk -F '\t' 'NR == FNR { in_range[$1] = 1; next } in_range[$3] { row[$2] = $0 } END { for (n in row) print row[n] }' \
-  "$work/shas" "$work/prs" | sort -t "$tab" -k1,1 -k2,2n >"$work/listed"
-[[ -s $work/listed ]] || print_only "$changelog"
+  "$work/shas" "$work/prs" | sort -t "$tab" -k1,1 -k2,2n >"$work/listed.titles"
+[[ -s $work/listed.titles ]] || print_only "$changelog"
+
+# The bodies of the listed pull requests, read in one query per 50 and added to each as a seventh
+# field, escaped by @tsv.
+: >"$work/bodies"
+cut -f2 "$work/listed.titles" | split -l 50 - "$work/numbers."
+for chunk in "$work"/numbers.*; do
+  query='query { repository(owner: "'"$owner"'", name: "'"$name"'") {'
+  while read -r number; do
+    query+=" p$number: pullRequest(number: $number) { number body }"
+  done <"$chunk"
+  query+=' } }'
+  gh api graphql -f query="$query" --jq '.data.repository[] | [.number, (.body // "")] | @tsv' >>"$work/bodies" </dev/null || {
+    echo "could not read the bodies of the listed pull requests" >&2; exit 1
+  }
+done
+awk -F '\t' 'FILENAME == ARGV[1] { body[$1] = $2; next } { print $0 "\t" body[$2] }' \
+  "$work/bodies" "$work/listed.titles" >"$work/listed.bodies"
+
+# The pull requests that listed batches land. A batch's body has a line "Lands N approved pull
+# request(s) together." followed by one line for each pull request it lands,
+# - [vectorcraft#N](https://github.com/storytold/vectorcraft/pull/N). The seventh field of each
+# listed pull request, its body, becomes the numbers it lands, separated by commas.
+awk -F '\t' -v OFS='\t' -v name="$name" -v upstream="$upstream" '
+  BEGIN { item = "^- \\[" name "#[0-9]+\\]\\(https://github\\.com/" upstream "/pull/[0-9]+\\)[ \t]*$" }
+  {
+    # The body comes escaped by @tsv. An escaped backslash becomes \034, which no line that is
+    # read here contains, and \n, \t and \r become a line feed, a tab and nothing.
+    body = $7
+    gsub(/\\\\/, "\034", body)
+    gsub(/\\n/, "\n", body)
+    gsub(/\\t/, "\t", body)
+    gsub(/\\r/, "", body)
+    n = split(body, line, "\n")
+    batch = 0
+    found = ""
+    # The list ends at the first line after the heading that is neither empty nor an item. An item
+    # whose two numbers differ, or whose number has a leading zero or more than nine digits, is
+    # left out.
+    for (i = 1; i <= n; i++) {
+      if (!batch) {
+        batch = line[i] ~ /^Lands [0-9]+ approved pull requests? together\./
+        continue
+      }
+      if (line[i] ~ /^[ \t]*$/) continue
+      if (line[i] !~ item) break
+      shown = line[i]
+      sub(/^- \[[^#]*#/, "", shown)
+      sub(/\].*/, "", shown)
+      linked = line[i]
+      sub(/.*\/pull\//, "", linked)
+      sub(/\).*/, "", linked)
+      if (shown == linked && shown !~ /^0/ && length(shown) <= 9) found = found (found == "" ? "" : ",") shown
+    }
+    $7 = found
+    print
+  }' "$work/listed.bodies" >"$work/listed"
+
+# Their numbers, authors and titles come from the merged pull requests read above, and the others
+# from one query per 50.
+awk -F '\t' '{ n = split($7, landed, ","); for (i = 1; i <= n; i++) if (landed[i] != $2) print landed[i] }' "$work/listed" |
+  sort -u >"$work/landed"
+awk -F '\t' 'FILENAME == ARGV[1] { want[$1] = 1; next } want[$2] { row[$2] = $2 "\t" $5 "\t" $6 } END { for (n in row) print row[n] }' \
+  "$work/landed" "$work/prs" >"$work/landed-info"
+cut -f1 "$work/landed-info" | sort -u | comm -23 "$work/landed" - >"$work/landed-missing"
+# describe_landed <file>: appends the number, author and title of each pull request in the file, one
+# number a line, to $work/landed-info. A number that is not a pull request is left out.
+describe_landed() {
+  local query number
+  query='query { repository(owner: "'"$owner"'", name: "'"$name"'") {'
+  while read -r number; do
+    query+=" p$number: issueOrPullRequest(number: $number) { ... on PullRequest { number title author { login __typename } } }"
+  done <"$1"
+  query+=' } }'
+  gh api graphql -f query="$query" --jq '.data.repository[] | select(.number != null)
+    | [.number, (if .author == null then "ghost" elif .author.__typename == "Bot" then "\(.author.login)[bot]" else .author.login end),
+      .title] | @tsv' >"$work/described" 2>"$work/described.err" </dev/null || return 1
+  cat "$work/described" >>"$work/landed-info"
+}
+[[ ! -s $work/landed-missing ]] || split -l 50 "$work/landed-missing" "$work/landed-missing."
+for chunk in "$work"/landed-missing.*; do
+  [[ -s $chunk ]] || continue
+  describe_landed "$chunk" && continue
+  # A number that resolves to nothing fails the whole request, so the numbers are read again one at
+  # a time.
+  while read -r number; do
+    printf '%s\n' "$number" >"$work/one"
+    describe_landed "$work/one" && continue
+    grep -q 'Could not resolve to an issue or pull request' "$work/described.err" || {
+      cat "$work/described.err" >&2; echo "could not read the pull requests that the listed batches land" >&2; exit 1
+    }
+  done <"$chunk"
+done
+# A landed number that is not a pull request keeps its line, with the link only.
+cut -f1 "$work/landed-info" | sort -u | comm -23 "$work/landed" - >"$work/landed-missing"
+while read -r number; do
+  echo "warning: a listed batch lands $number, which is not a pull request of $upstream" >&2
+done <"$work/landed-missing"
 
 # New contributors: listed authors without a merged pull request outside the list, in the order
 # their first pull request is listed. An author is not new when the search counts more merged pull
@@ -241,6 +343,7 @@ done
 heading="## What's Changed"
 # The titles come escaped by jq's @tsv (\\, \t, \n and \r). A backslash is unescaped; a tab, line feed or
 # carriage return becomes a space, so each title stays on its own list line and cannot add lines to the notes.
+# Under a batch, an indented line names each pull request it lands, in the order of its body.
 awk -F '\t' -v repo="$upstream" '
   function unescape(s,   out, i, c) {
     out = ""
@@ -254,7 +357,17 @@ awk -F '\t' -v repo="$upstream" '
     }
     return out
   }
-  { printf "* %s by @%s in https://github.com/%s/pull/%s\n", unescape($6), $5, repo, $2 }' "$work/listed" >"$work/lines"
+  FILENAME == ARGV[1] { author[$1] = $2; title[$1] = $3; next }
+  {
+    printf "* %s by @%s in https://github.com/%s/pull/%s\n", unescape($6), $5, repo, $2
+    n = split($7, landed, ",")
+    delete shown
+    for (i = 1; i <= n; i++) {
+      if (landed[i] == $2 || shown[landed[i]]++) continue
+      if (!(landed[i] in title)) printf "  * lands: https://github.com/%s/pull/%s\n", repo, landed[i]
+      else printf "  * lands: %s by @%s in https://github.com/%s/pull/%s\n", unescape(title[landed[i]]), author[landed[i]], repo, landed[i]
+    }
+  }' "$work/landed-info" "$work/listed" >"$work/lines"
 write_notes() {
   printf '%s\n' "$heading"
   cat "$work/lines"
@@ -265,9 +378,20 @@ write_notes() {
   fi
   printf '\n%s\n' "$changelog"
 }
-# keep_within <file> <bytes>: the first lines of the file that fit in <bytes>.
+# keep_within <file> <bytes>: the first entries of the file that fit in <bytes>. An entry is a line
+# and the indented lines that follow it, so a batch is kept or cut with the lines under it.
 keep_within() {
-  LC_ALL=C awk -v budget="$2" '{ used += length($0) + 1; if (used > budget) exit; print }' "$1"
+  LC_ALL=C awk -v budget="$2" '
+    function flush() {
+      if (used + size > budget) { full = 1; return }
+      used += size
+      printf "%s", entry
+      entry = ""
+      size = 0
+    }
+    !/^  / && size > 0 { flush(); if (full) exit }
+    { entry = entry $0 "\n"; size += length($0) + 1 }
+    END { if (!full && size > 0) flush() }' "$1"
 }
 write_notes >"$work/notes"
 if (($(wc -c <"$work/notes") > limit)); then
