@@ -101,7 +101,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: storytold/craft-common-actions
-          ref: 869aaf1c22323eb78c4a1eeec68b0bcc9d4b64da
+          ref: 54bbff3c23ce7cdc47b9c1673e822427f4a49853
           path: craft-common-actions
           sparse-checkout: actions/refresh-contributors
           persist-credentials: false
@@ -137,10 +137,10 @@ jobs:
     permissions:
       contents: write
       packages: write
-    # Pinned to craft-common-actions main of 2026-12-13, which runs the web build's wasm-opt in a
-    # web-optimize job with swap. The pin covers the workflow file and the actions it calls with
-    # `$/`; it calls its other composite actions at @main.
-    uses: storytold/craft-common-actions/.github/workflows/release.yml@869aaf1c22323eb78c4a1eeec68b0bcc9d4b64da
+    # Pinned to craft-common-actions main of 2026-12-19, which compresses the web job's swapped
+    # memory and gives that job 120 minutes. The pin covers the workflow file and the actions it
+    # calls with `$/`; it calls its other composite actions at @main.
+    uses: storytold/craft-common-actions/.github/workflows/release.yml@54bbff3c23ce7cdc47b9c1673e822427f4a49853
     with:
       dry-run: true
       stage-flatpak-oci: true
@@ -163,7 +163,7 @@ jobs:
     permissions:
       contents: write
       packages: write
-    uses: storytold/craft-common-actions/.github/workflows/release.yml@869aaf1c22323eb78c4a1eeec68b0bcc9d4b64da
+    uses: storytold/craft-common-actions/.github/workflows/release.yml@54bbff3c23ce7cdc47b9c1673e822427f4a49853
     with:
       dry-run: false
       stage-flatpak-oci: true
@@ -219,7 +219,7 @@ jobs:
           gh release download "$TAG" --dir assets --pattern '*-freebsd-*.pkg' --pattern '*-freebsd-*.tar.gz' --pattern SHA256SUMS.txt
       - name: Import the Linux signing key
         id: key
-        uses: storytold/craft-common-actions/actions/import-signing-key@869aaf1c22323eb78c4a1eeec68b0bcc9d4b64da
+        uses: storytold/craft-common-actions/actions/import-signing-key@54bbff3c23ce7cdc47b9c1673e822427f4a49853
         with:
           key: ${{ secrets.LINUX_SIGNING_KEY }}
       - name: Sign the FreeBSD files and the checksum list
@@ -302,7 +302,7 @@ jobs:
           fi
       - name: Import the Linux signing key
         id: key
-        uses: storytold/craft-common-actions/actions/import-signing-key@869aaf1c22323eb78c4a1eeec68b0bcc9d4b64da
+        uses: storytold/craft-common-actions/actions/import-signing-key@54bbff3c23ce7cdc47b9c1673e822427f4a49853
         with:
           key: ${{ secrets.LINUX_SIGNING_KEY }}
       - name: Sign SHA3-512SUMS.txt
@@ -492,3 +492,31 @@ jobs:
           gh release edit "$TAG" --title "VectorCraft $VERSION release candidate" --notes-file "$notes" \
             --draft=false --prerelease=false --latest="$latest"
           echo "Published $TAG (latest: $latest)." >>"$GITHUB_STEP_SUMMARY"
+
+  # GitHub ends a job that runs out of time as canceled, and the jobs that need it are skipped
+  # without a message. This job then fails with the names of the canceled jobs. It does not run when
+  # somebody cancels the whole run.
+  canceled:
+    name: Report a canceled job
+    needs: [source, credits, dry-run, release, freebsd-sign, checksums, publish]
+    if: ${{ !cancelled() && contains(needs.*.result, 'cancelled') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      JOBS: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs?per_page=100
+      PUBLISH: ${{ needs.publish.result }}
+    steps:
+      - name: Name the canceled jobs
+        run: |
+          set -euo pipefail
+          names="$(gh api --paginate "$JOBS" --jq '.jobs[] | select(.conclusion == "cancelled") | .name' | paste -sd ';' | sed 's/;/; /g')" || names=
+          if [ "$PUBLISH" = skipped ]; then
+            outcome="No release candidate was published"
+          else
+            outcome="Publishing did not finish, so check whether the release is still a draft"
+          fi
+          echo "::error::$outcome. GitHub canceled ${names:-a job}, most often because the job reached its time limit; its own log gives the reason."
+          exit 1
