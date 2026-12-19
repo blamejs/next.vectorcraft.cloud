@@ -331,6 +331,9 @@ test("an invalid version or rc number is an error when --if-newer would cut noth
   const version = cut(release("new", "0.27.0-rc.10"), "--if-newer", "--version", "0.27", "middle");
   assert.equal(version.code, "2");
   assert.match(version.err, /--version must look like 0\.26\.0, not 0\.27/);
+  const empty = cut(release("new", "0.27.0-rc.10"), "--if-newer", "--version", "", "middle");
+  assert.equal(empty.code, "2");
+  assert.match(empty.err, /--version needs a value/);
   const number = cut(release("new", "0.27.0-rc.10"), "--if-newer", "middle", "0");
   assert.equal(number.code, "2");
   assert.match(number.err, /the rc number must be a whole number from 1, not 0/);

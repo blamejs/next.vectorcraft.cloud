@@ -56,7 +56,7 @@ while [[ $# -gt 0 ]]; do
     --dry-run) dry_run=true; branch="rc-dry-run"; shift ;;
     --if-newer) if_newer=true; shift ;;
     --version)
-      [[ $# -ge 2 ]] || { echo "--version needs a value" >&2; exit 2; }
+      [[ -n ${2:-} ]] || { echo "--version needs a value" >&2; exit 2; }
       base_version=$2; shift 2 ;;
     -h | --help) sed -n '2,45p' "$0"; exit 0 ;;
     -*) echo "unknown option $1" >&2; exit 2 ;;
