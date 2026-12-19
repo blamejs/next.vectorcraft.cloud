@@ -2,7 +2,7 @@
 # Cut a VectorCraft release candidate: push VectorCraft's tree at one commit to the `release`
 # branch of this repository, which starts .github/workflows/rc-release.yml.
 #
-# Usage: scripts/cut-rc.sh [--dry-run] [--version X.Y.Z] [<vectorcraft-ref> [<rc-number>]]
+# Usage: scripts/cut-rc.sh [--dry-run | --if-newer] [--version X.Y.Z] [<vectorcraft-ref> [<rc-number>]]
 #
 #   <vectorcraft-ref>  a branch, tag or commit of storytold/vectorcraft (default: main)
 #   <rc-number>        N in X.Y.Z-rc.N (default: one more than the highest candidate number for
@@ -15,9 +15,20 @@
 #                      0.27.0; rc and nightly releases are skipped)
 #   --dry-run          push to `rc-dry-run` instead: every platform except macOS is built, nothing
 #                      is signed and no release is made
+#   --if-newer         cut only when the VectorCraft commit is newer than the one the candidate on
+#                      the release branch was built from (RC-SOURCE.txt at its tip). When that
+#                      commit, or the one the latest release was built from, is the same or newer,
+#                      the script prints a notice, pushes nothing and succeeds. It fails when the
+#                      release branch or its RC-SOURCE.txt is missing, when the commit and that
+#                      candidate's have diverged, or when a comparison fails. publish.yml uses it.
 #
-# Without --dry-run, the script stops when the VectorCraft commit is older than the one the latest
-# release of this repository was built from and the new tag would sort above that release's tag.
+# Without --dry-run and --if-newer, the script stops when the VectorCraft commit is older than the
+# one the latest release of this repository was built from and the new tag would sort above that
+# release's tag. It does not compare the commit with the candidate on the release branch.
+#
+# Without --dry-run, the push replaces only the release branch tip that was there when the script
+# started. When another cut moves the branch in the meantime, the script fails, or with --if-newer
+# compares again.
 #
 # Run it from a clone of this repository, with the branch checked out whose
 # .github/workflows/rc-release.yml should build the candidate (normally main, up to date). It
@@ -38,21 +49,26 @@ set -euo pipefail
 upstream=storytold/vectorcraft
 branch=release
 dry_run=false
+if_newer=false
 base_version=
 while [[ $# -gt 0 ]]; do
   case $1 in
     --dry-run) dry_run=true; branch="rc-dry-run"; shift ;;
+    --if-newer) if_newer=true; shift ;;
     --version)
       [[ $# -ge 2 ]] || { echo "--version needs a value" >&2; exit 2; }
       base_version=$2; shift 2 ;;
-    -h | --help) sed -n '2,34p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,45p' "$0"; exit 0 ;;
     -*) echo "unknown option $1" >&2; exit 2 ;;
     *) break ;;
   esac
 done
-[[ $# -le 2 ]] || { echo "usage: scripts/cut-rc.sh [--dry-run] [--version X.Y.Z] [<vectorcraft-ref> [<rc-number>]]" >&2; exit 2; }
+[[ $# -le 2 ]] || { echo "usage: scripts/cut-rc.sh [--dry-run | --if-newer] [--version X.Y.Z] [<vectorcraft-ref> [<rc-number>]]" >&2; exit 2; }
+[[ $dry_run == false || $if_newer == false ]] || { echo "--dry-run and --if-newer cannot be used together" >&2; exit 2; }
 ref=${1:-main}
 rc=${2:-}
+[[ -z $rc || $rc =~ ^[1-9][0-9]*$ ]] || { echo "the rc number must be a whole number from 1, not $rc" >&2; exit 2; }
+if [[ -n $base_version ]]; then base_version=$(rc_version "$base_version" "" "" "") || exit $?; fi
 
 root=$(git rev-parse --show-toplevel)
 cd "$root"
@@ -70,6 +86,58 @@ git cat-file -e "HEAD:$notes_script" 2>/dev/null || { echo "HEAD has no $notes_s
 sha=$(gh api "repos/$upstream/commits/$ref" --jq .sha)
 [[ $sha =~ ^[0-9a-f]{40}$ ]] || { echo "could not resolve $upstream $ref: $sha" >&2; exit 1; }
 echo "VectorCraft $ref is $sha"
+
+# Sets release_tip to the commit at the tip of the release branch, or to nothing when there is no
+# such branch.
+read_release_tip() {
+  release_tip=$(git ls-remote origin refs/heads/release) || {
+    echo "could not read the release branch of $repo" >&2; exit 1
+  }
+  release_tip=${release_tip%%[[:space:]]*}
+}
+
+# skip_cut <source> <where>: ends the script with success, for --if-newer.
+skip_cut() {
+  local prefix=
+  if [[ ${GITHUB_ACTIONS:-} == true ]]; then prefix=::notice::; fi
+  echo "${prefix}No release candidate is cut from VectorCraft $sha: $2 was built from $1, which is the same commit or a newer one."
+  exit 0
+}
+
+# For --if-newer: returns when the commit is newer than the source of the candidate at release_tip.
+# It ends the script with success when the commit is the same or older, and with an error when the
+# two cannot be ordered.
+require_newer() {
+  local source log status version
+  if [[ -z $release_tip ]]; then
+    echo "$repo has no release branch, so --if-newer has no candidate to compare $sha with; cut one by hand without --if-newer" >&2
+    exit 1
+  fi
+  log=$(gh api "repos/$repo/contents/RC-SOURCE.txt?ref=$release_tip" -H 'Accept: application/vnd.github.raw+json' 2>&1) || {
+    printf 'could not read RC-SOURCE.txt at %s, the tip of the release branch of %s\n%s\n' "$release_tip" "$repo" "$log" >&2
+    exit 1
+  }
+  source=$(sed -n 's/^vectorcraft=//p' <<<"$log")
+  version=$(sed -n 's/^version=//p' <<<"$log")
+  [[ $source =~ ^[0-9a-f]{40}$ ]] || { echo "RC-SOURCE.txt at $release_tip names no VectorCraft commit" >&2; exit 1; }
+  status=$(gh api "repos/$upstream/compare/$source...$sha" --jq .status) || {
+    echo "could not compare VectorCraft $sha with $source, the source of ${version:-the candidate on the release branch}" >&2
+    exit 1
+  }
+  case $status in
+    ahead) echo "VectorCraft $sha is newer than $source, the source of ${version:-the candidate on the release branch}" ;;
+    identical | behind) skip_cut "$source" "${version:-the candidate on the release branch}" ;;
+    diverged)
+      echo "VectorCraft $sha and $source, the source of ${version:-the candidate on the release branch}, have diverged; cut by hand without --if-newer if $sha is the one to release" >&2
+      exit 1 ;;
+    *) echo "unexpected comparison of VectorCraft $sha with $source: $status" >&2; exit 1 ;;
+  esac
+}
+
+release_tip=
+if [[ $dry_run == false ]]; then read_release_tip; fi
+if [[ $if_newer == true ]]; then require_newer; fi
+
 git fetch --quiet --no-tags --depth 1 "https://github.com/$upstream.git" "$sha"
 git cat-file -e "$sha^{commit}"
 if git cat-file -e "$sha:$notes_script" 2>/dev/null; then
@@ -104,8 +172,8 @@ if [[ -z $base_version ]]; then
     echo "could not list the releases of $upstream" >&2
     release_tags=
   fi
+  base_version=$(rc_version "" "$commit_version" "$release_version" "$release_tags") || exit $?
 fi
-base_version=$(rc_version "$base_version" "$commit_version" "$release_version" "$release_tags") || exit $?
 if [[ -z $rc ]]; then
   tags=$(gh api --paginate "repos/$repo/tags" --jq '.[].name') || {
     echo "could not list tags in $repo" >&2; exit 1
@@ -128,8 +196,8 @@ if [[ -z $rc ]]; then
     if [[ $n =~ ^[1-9][0-9]*$ ]] && (( n > highest )); then highest=$n; fi
   done <<<"$tags"$'\n'"$releases"$'\n'"$release_tag"
   rc=$((highest + 1))
+  [[ $rc =~ ^[1-9][0-9]*$ ]] || { echo "the rc number must be a whole number from 1, not $rc" >&2; exit 2; }
 fi
-[[ $rc =~ ^[1-9][0-9]*$ ]] || { echo "the rc number must be a whole number from 1, not $rc" >&2; exit 2; }
 version="$base_version-rc.$rc"
 if [[ $dry_run == false ]] && gh release view "v$version" --repo "$repo" --json isDraft --jq .isDraft 2>/dev/null | grep -qx false; then
   echo "v$version is already published in $repo; choose another rc number" >&2
@@ -147,14 +215,20 @@ if [[ $dry_run == false ]]; then
     grep -qE '\(HTTP 404\)$' <<<"$latest_log" || {
       printf 'could not read the latest release of %s\n%s\n' "$repo" "$latest_log" >&2; exit 1
     }
-  elif rc_tag_above "v$version" "$latest_tag"; then
+  elif [[ $if_newer == true ]] || rc_tag_above "v$version" "$latest_tag"; then
     latest_source=$(gh api "repos/$repo/contents/RC-SOURCE.txt?ref=$latest_tag" \
       -H 'Accept: application/vnd.github.raw+json' | sed -n 's/^vectorcraft=//p') || {
       echo "could not read RC-SOURCE.txt at $latest_tag in $repo" >&2; exit 1
     }
     [[ $latest_source =~ ^[0-9a-f]{40}$ ]] || { echo "RC-SOURCE.txt at $latest_tag names no VectorCraft commit" >&2; exit 1; }
     if status=$(gh api "repos/$upstream/compare/$latest_source...$sha" --jq .status); then
+      # A latest release whose commit has diverged does not stop --if-newer: require_newer has found
+      # the commit newer than the candidate on the release branch, which may still be building.
+      if [[ $if_newer == true && $status =~ ^(identical|behind)$ ]]; then skip_cut "$latest_source" "$latest_tag"; fi
       rc_check_older_source "v$version" "$latest_tag" "$latest_source" "$status" || exit 1
+    elif [[ $if_newer == true ]]; then
+      echo "could not compare VectorCraft $sha with $latest_source, the source of $latest_tag" >&2
+      exit 1
     else
       echo "warning: could not compare VectorCraft $sha with $latest_source, the source of $latest_tag" >&2
     fi
@@ -205,7 +279,20 @@ unset GIT_INDEX_FILE
 commit=$(git commit-tree "$tree" -m "VectorCraft $version release candidate" -m "Built from https://github.com/$upstream/commit/$sha")
 
 echo "Pushing $commit (VectorCraft $sha as $version) to $repo $branch"
-git push --force origin "$commit:refs/heads/$branch"
+if [[ $dry_run == true ]]; then
+  git push --force origin "$commit:refs/heads/$branch"
+elif ! git push --force-with-lease="refs/heads/$branch:$release_tip" origin "$commit:refs/heads/$branch"; then
+  checked_tip=$release_tip
+  read_release_tip
+  if [[ $release_tip == "$checked_tip" ]]; then
+    echo "could not push to the $branch branch of $repo" >&2
+    exit 1
+  elif [[ $release_tip != "$commit" ]]; then
+    if [[ $if_newer == true ]]; then require_newer; fi
+    echo "the $branch branch of $repo moved from ${checked_tip:-nothing} to ${release_tip:-nothing} during this cut; run the script again" >&2
+    exit 1
+  fi
+fi
 echo "The release candidate builds at https://github.com/$repo/actions/workflows/rc-release.yml?query=branch%3A$branch"
 if [[ $dry_run == false ]]; then
   echo "When it passes, the files are at https://github.com/$repo/releases/tag/v$version"
