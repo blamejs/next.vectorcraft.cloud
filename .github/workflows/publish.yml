@@ -320,7 +320,8 @@ jobs:
 
   # Cuts the next release candidate from the commit this run published (scripts/cut-rc.sh). The push
   # to `release` carries workflow files, so it needs RC_PUSH_TOKEN, a token that may write
-  # workflows; without it the job skips the cut with a notice.
+  # workflows; without it the job skips the cut with a notice. It also skips the cut with a notice
+  # when the candidate on `release` was built from the same commit or a newer one.
   rc:
     needs: [compare, publish]
     if: needs.publish.outputs.checked == 'true'
@@ -349,7 +350,7 @@ jobs:
           GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
           GIT_COMMITTER_NAME: github-actions[bot]
           GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
-        run: scripts/cut-rc.sh "$SHA"
+        run: scripts/cut-rc.sh --if-newer "$SHA"
 
   # On runs that build nothing, retries the deletions an earlier run could not finish.
   cleanup:

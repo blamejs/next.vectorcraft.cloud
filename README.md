@@ -22,7 +22,7 @@ https://next.vectorcraft.cloud/ serves a web build of the `main` branch of https
     deletes older ones. When the run's commit is not newer on `main` than the published build, the job does not
     publish it.
   - `rc` runs when `publish` published the commit and its check passed, and cuts a release candidate from that
-    commit (see Release candidates).
+    commit, unless the newest candidate was built from the same commit or a newer one (see Release candidates).
 - Run the workflow by hand from the Actions tab. With `force` set, it builds and publishes the head of `main` even
   when that commit is already current or failed its check before.
 - `scripts/current.sh web-app-next` prints `STATE`: the served build (`current=`), the build served before it
@@ -54,7 +54,15 @@ from an older VectorCraft commit than the latest release is not marked latest ei
 tag. Candidates are for testing; there is no package repository.
 
 Each time `publish.yml` publishes a new `main` commit and the site check passes, its `rc` job cuts
-the next candidate from that commit. To cut one by hand, run this from an up-to-date `main`:
+the next candidate from that commit with `scripts/cut-rc.sh --if-newer`. The build takes about two
+hours, and a candidate can be cut by hand from a newer commit in that time. When the candidate at
+the tip of the `release` branch (`RC-SOURCE.txt` names its VectorCraft commit) or the latest release
+was built from the same commit or a newer one, the job shows a notice, cuts nothing and succeeds.
+The job fails without cutting when the `release` branch or its `RC-SOURCE.txt` is missing, when
+the commit has diverged from the one that candidate or the latest release was built from, or when
+GitHub cannot compare the commits. Cut the next candidate by hand in those cases.
+
+To cut one by hand, run this from an up-to-date `main`:
 
 ```sh
 scripts/cut-rc.sh [<vectorcraft-ref> [<rc-number>]]
@@ -73,6 +81,12 @@ drafts, and `RC-SOURCE.txt` at the tip of the `release` branch. Without `--dry-r
 stops when the VectorCraft commit is older than the commit the latest release was built from (the
 one named in that release's `RC-SOURCE.txt`) and the new tag would sort above the latest release's
 tag. To cut such a commit, give `--version` and an rc number that sort below the latest release.
+Without `--if-newer`, the script does not compare the commit with the candidate on the `release`
+branch.
+
+The push replaces only the tip of `release` that was there when the script started. When another cut
+moves the branch in the meantime, a cut by hand fails and can be run again, and `--if-newer`
+compares with the new tip.
 
 The script pushes a commit with no parent to the `release` branch: VectorCraft's tree at that
 commit, plus `.github/workflows/rc-release.yml` and `scripts/rc-notes.sh` from the checked-out
@@ -125,6 +139,7 @@ Without that secret the job skips the cut with a notice.
 
 ## Checks
 
-- `npm test` runs the Worker's tests.
+- `npm test` runs the tests of the Worker and the release candidate scripts. The tests of `scripts/cut-rc.sh` use
+  local repositories and a stand-in for `gh`, and they make no network request.
 - `scripts/check.sh https://next.vectorcraft.cloud/ <id>` checks the live site, where `<id>` is the `current=` value
   that `scripts/current.sh web-app-next` prints.
