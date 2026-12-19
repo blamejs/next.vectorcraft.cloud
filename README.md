@@ -96,7 +96,9 @@ compile time (`ci.yml`, which xtask reads). The script stops before pushing when
 start a run in this repository: when its `on:` block names `release`, `rc-dry-run` or
 `workflow_run`, or has a push trigger without a `branches` filter. The push starts `rc-release.yml`, which
 calls the shared release workflow of storytold/craft-common-actions with VectorCraft's inputs. The
-workflow file is pinned to a commit; it calls its own actions at `@main`. The files appear in a
+workflow file and the actions it calls with `$/` are pinned to a commit; it calls its other actions
+at `@main`. GitHub cancels a job that reaches its time limit, and the jobs that need it, `publish`
+included, are skipped; the `canceled` job then fails with the name of the canceled job. The files appear in a
 draft release `v<version>-rc.<n>`. The shared workflow's FreeBSD jobs write a `.pkg` beside each
 FreeBSD tarball. On `release` the `freebsd-sign` job signs the FreeBSD tarballs and packages and
 adds the signatures to `SHA256SUMS.txt`. When every
