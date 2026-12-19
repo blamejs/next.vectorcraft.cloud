@@ -19,8 +19,8 @@
 #                      the release branch was built from (RC-SOURCE.txt at its tip). When that
 #                      commit, or the one the latest release was built from, is the same or newer,
 #                      the script prints a notice, pushes nothing and succeeds. It fails when the
-#                      release branch or its RC-SOURCE.txt is missing, when the commit and that
-#                      candidate's have diverged, or when a comparison fails. publish.yml uses it.
+#                      release branch or its RC-SOURCE.txt is missing, when the commit and either
+#                      of those have diverged, or when a comparison fails. publish.yml uses it.
 #
 # Without --dry-run and --if-newer, the script stops when the VectorCraft commit is older than the
 # one the latest release of this repository was built from and the new tag would sort above that
@@ -104,11 +104,28 @@ skip_cut() {
   exit 0
 }
 
-# For --if-newer: returns when the commit is newer than the source of the candidate at release_tip.
-# It ends the script with success when the commit is the same or older, and with an error when the
-# two cannot be ordered.
+# require_ahead <source> <where>: for --if-newer, returns when the commit is newer than <source>, the
+# commit that <where> was built from. It ends the script with success when the commit is the same or
+# older, and with an error when the two cannot be ordered.
+require_ahead() {
+  local status
+  status=$(gh api "repos/$upstream/compare/$1...$sha" --jq .status) || {
+    echo "could not compare VectorCraft $sha with $1, the source of $2" >&2
+    exit 1
+  }
+  case $status in
+    ahead) echo "VectorCraft $sha is newer than $1, the source of $2" ;;
+    identical | behind) skip_cut "$1" "$2" ;;
+    diverged)
+      echo "VectorCraft $sha and $1, the source of $2, have diverged; cut by hand without --if-newer if $sha is the one to release" >&2
+      exit 1 ;;
+    *) echo "unexpected comparison of VectorCraft $sha with $1: $status" >&2; exit 1 ;;
+  esac
+}
+
+# For --if-newer: require_ahead for the candidate at release_tip.
 require_newer() {
-  local source log status version
+  local source log version
   if [[ -z $release_tip ]]; then
     echo "$repo has no release branch, so --if-newer has no candidate to compare $sha with; cut one by hand without --if-newer" >&2
     exit 1
@@ -120,23 +137,41 @@ require_newer() {
   source=$(sed -n 's/^vectorcraft=//p' <<<"$log")
   version=$(sed -n 's/^version=//p' <<<"$log")
   [[ $source =~ ^[0-9a-f]{40}$ ]] || { echo "RC-SOURCE.txt at $release_tip names no VectorCraft commit" >&2; exit 1; }
-  status=$(gh api "repos/$upstream/compare/$source...$sha" --jq .status) || {
-    echo "could not compare VectorCraft $sha with $source, the source of ${version:-the candidate on the release branch}" >&2
-    exit 1
-  }
-  case $status in
-    ahead) echo "VectorCraft $sha is newer than $source, the source of ${version:-the candidate on the release branch}" ;;
-    identical | behind) skip_cut "$source" "${version:-the candidate on the release branch}" ;;
-    diverged)
-      echo "VectorCraft $sha and $source, the source of ${version:-the candidate on the release branch}, have diverged; cut by hand without --if-newer if $sha is the one to release" >&2
-      exit 1 ;;
-    *) echo "unexpected comparison of VectorCraft $sha with $source: $status" >&2; exit 1 ;;
-  esac
+  require_ahead "$source" "${version:-the candidate on the release branch}"
+}
+
+# A candidate for an older VectorCraft commit (a rerun of an older cut) must not become the latest
+# release in place of a candidate built from a newer commit. With --if-newer, the commit must be
+# newer than the latest release's, and $version is not read.
+check_latest_release() {
+  local err log source status tag ok=true
+  err=$(mktemp)
+  tag=$(gh api "repos/$repo/releases/latest" --jq .tag_name 2>"$err") || ok=false
+  log=$(<"$err")
+  rm -f "$err"
+  if [[ $ok == false ]]; then
+    grep -qE '\(HTTP 404\)$' <<<"$log" || {
+      printf 'could not read the latest release of %s\n%s\n' "$repo" "$log" >&2; exit 1
+    }
+  elif [[ $if_newer == true ]] || rc_tag_above "v$version" "$tag"; then
+    source=$(gh api "repos/$repo/contents/RC-SOURCE.txt?ref=$tag" \
+      -H 'Accept: application/vnd.github.raw+json' | sed -n 's/^vectorcraft=//p') || {
+      echo "could not read RC-SOURCE.txt at $tag in $repo" >&2; exit 1
+    }
+    [[ $source =~ ^[0-9a-f]{40}$ ]] || { echo "RC-SOURCE.txt at $tag names no VectorCraft commit" >&2; exit 1; }
+    if [[ $if_newer == true ]]; then
+      require_ahead "$source" "$tag"
+    elif status=$(gh api "repos/$upstream/compare/$source...$sha" --jq .status); then
+      rc_check_older_source "v$version" "$tag" "$source" "$status" || exit 1
+    else
+      echo "warning: could not compare VectorCraft $sha with $source, the source of $tag" >&2
+    fi
+  fi
 }
 
 release_tip=
 if [[ $dry_run == false ]]; then read_release_tip; fi
-if [[ $if_newer == true ]]; then require_newer; fi
+if [[ $if_newer == true ]]; then require_newer; check_latest_release; fi
 
 git fetch --quiet --no-tags --depth 1 "https://github.com/$upstream.git" "$sha"
 git cat-file -e "$sha^{commit}"
@@ -203,37 +238,6 @@ if [[ $dry_run == false ]] && gh release view "v$version" --repo "$repo" --json 
   echo "v$version is already published in $repo; choose another rc number" >&2
   exit 1
 fi
-# A candidate for an older VectorCraft commit (a rerun of an older cut) must not become the latest
-# release in place of a candidate built from a newer commit.
-if [[ $dry_run == false ]]; then
-  latest_err=$(mktemp)
-  latest_ok=true
-  latest_tag=$(gh api "repos/$repo/releases/latest" --jq .tag_name 2>"$latest_err") || latest_ok=false
-  latest_log=$(<"$latest_err")
-  rm -f "$latest_err"
-  if [[ $latest_ok == false ]]; then
-    grep -qE '\(HTTP 404\)$' <<<"$latest_log" || {
-      printf 'could not read the latest release of %s\n%s\n' "$repo" "$latest_log" >&2; exit 1
-    }
-  elif [[ $if_newer == true ]] || rc_tag_above "v$version" "$latest_tag"; then
-    latest_source=$(gh api "repos/$repo/contents/RC-SOURCE.txt?ref=$latest_tag" \
-      -H 'Accept: application/vnd.github.raw+json' | sed -n 's/^vectorcraft=//p') || {
-      echo "could not read RC-SOURCE.txt at $latest_tag in $repo" >&2; exit 1
-    }
-    [[ $latest_source =~ ^[0-9a-f]{40}$ ]] || { echo "RC-SOURCE.txt at $latest_tag names no VectorCraft commit" >&2; exit 1; }
-    if status=$(gh api "repos/$upstream/compare/$latest_source...$sha" --jq .status); then
-      # A latest release whose commit has diverged does not stop --if-newer: require_newer has found
-      # the commit newer than the candidate on the release branch, which may still be building.
-      if [[ $if_newer == true && $status =~ ^(identical|behind)$ ]]; then skip_cut "$latest_source" "$latest_tag"; fi
-      rc_check_older_source "v$version" "$latest_tag" "$latest_source" "$status" || exit 1
-    elif [[ $if_newer == true ]]; then
-      echo "could not compare VectorCraft $sha with $latest_source, the source of $latest_tag" >&2
-      exit 1
-    else
-      echo "warning: could not compare VectorCraft $sha with $latest_source, the source of $latest_tag" >&2
-    fi
-  fi
-fi
 
 # The VectorCraft workflows that its Rust code reads with include_str! or include_bytes!.
 kept=()
@@ -277,6 +281,10 @@ git update-index --add --cacheinfo "100644,$source_blob,RC-SOURCE.txt"
 tree=$(git write-tree)
 unset GIT_INDEX_FILE
 commit=$(git commit-tree "$tree" -m "VectorCraft $version release candidate" -m "Built from https://github.com/$upstream/commit/$sha")
+
+# Last before the push: another candidate can become the latest release without moving the release
+# branch.
+if [[ $dry_run == false ]]; then check_latest_release; fi
 
 echo "Pushing $commit (VectorCraft $sha as $version) to $repo $branch"
 if [[ $dry_run == true ]]; then

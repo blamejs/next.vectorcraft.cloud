@@ -220,13 +220,49 @@ test("--if-newer cuts nothing when the latest release is newer than an older can
   const lower = cut(`${release("old", "0.26.0-rc.3")}\n${latest("new", "0.27.0-rc.10")}`, "--if-newer", "--version", "0.26.0", "middle");
   assert.equal(lower.code, "0", lower.err);
   assert.equal(lower.moved, "no");
+
+  // The commit could not be cut: its tree already has the notes script.
+  const uncuttable = `git -C "$T/up" checkout -q --detach old
+mkdir "$T/up/scripts"
+echo notes >"$T/up/scripts/rc-notes.sh"
+git -C "$T/up" add scripts
+git -C "$T/up" commit -q -m uncuttable
+git -C "$T/up" tag uncuttable
+git -C "$T/up" commit -q --allow-empty -m after
+git -C "$T/up" tag after
+git -C "$T/up" push -q "file://$up" uncuttable after`;
+  const early = cut(`${uncuttable}\n${release("old", "0.26.0-rc.3")}\n${latest("after", "0.27.0-rc.10")}`, "--if-newer", "uncuttable");
+  assert.equal(early.code, "0", early.err);
+  assert.equal(early.moved, "no");
+  assert.match(early.out, /^No release candidate is cut/m);
 });
 
-test("--if-newer cuts a commit newer than the candidate on the branch when the latest release has diverged", { skip }, () => {
-  const run = cut(`${release("middle", "0.27.0-rc.11")}\n${latest("side", "0.27.0-rc.10")}`, "--if-newer", "new");
+test("--if-newer fails when the commit and the latest release's have diverged", { skip }, () => {
+  const before = `${release("middle", "0.27.0-rc.11")}\n${latest("side", "0.27.0-rc.10")}`;
+  const automatic = cut(before, "--if-newer", "new");
+  assert.equal(automatic.code, "1");
+  assert.equal(automatic.moved, "no");
+  assert.match(automatic.err, /the source of v0\.27\.0-rc\.10, have diverged; cut by hand without --if-newer/);
+
+  const byHand = cut(before, "new");
+  assert.equal(byHand.code, "0", byHand.err);
+  assert.equal(byHand.commit, "new");
+  assert.equal(byHand.version, "0.27.0-rc.12");
+});
+
+test("--if-newer cuts nothing when a newer candidate becomes the latest release during the cut", { skip }, () => {
+  // The git that the script runs publishes the other candidate when it writes the new tree.
+  const before = `${release("old", "0.26.0-rc.3")}
+real=$(command -v git)
+export real
+publish() { ${latest("new", "0.27.0-rc.10")}; }
+export -f publish
+printf '%s\\n' '#!/usr/bin/env bash' 'if [[ $1 == write-tree ]]; then (unset GIT_INDEX_FILE; publish); fi' 'exec "$real" "$@"' >"$T/bin/git"
+chmod +x "$T/bin/git"`;
+  const run = cut(before, "--if-newer", "middle");
   assert.equal(run.code, "0", run.err);
-  assert.equal(run.commit, "new");
-  assert.equal(run.version, "0.27.0-rc.12");
+  assert.equal(run.moved, "no");
+  assert.match(run.out, /No release candidate is cut from VectorCraft [0-9a-f]{40}: v0\.27\.0-rc\.10 was built from/);
 });
 
 test("--if-newer compares again when another cut lands before the push", { skip }, () => {

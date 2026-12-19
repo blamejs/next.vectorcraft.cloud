@@ -59,8 +59,8 @@ hours, and a candidate can be cut by hand from a newer commit in that time. When
 the tip of the `release` branch (`RC-SOURCE.txt` names its VectorCraft commit) or the latest release
 was built from the same commit or a newer one, the job shows a notice, cuts nothing and succeeds.
 The job fails without cutting when the `release` branch or its `RC-SOURCE.txt` is missing, when
-the commit and the one that candidate was built from have diverged, or when GitHub cannot compare
-the commits. Cut the next candidate by hand in those cases.
+the commit has diverged from the one that candidate or the latest release was built from, or when
+GitHub cannot compare the commits. Cut the next candidate by hand in those cases.
 
 To cut one by hand, run this from an up-to-date `main`:
 
