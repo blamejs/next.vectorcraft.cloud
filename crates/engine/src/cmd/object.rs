@@ -1,0 +1,53 @@
+//! Object menu: transforms, arrange, group, lock/hide, compound paths, clipping masks, isolation,
+//! align & distribute, object properties.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use craft_geom::shapes::CornerKind;
+use craft_geom::{Affine, FillRule, PathData, Point, Rect, Vec2};
+use serde_json::{Value, json};
+use vectorcraft_color::{BlendMode, Paint};
+use vectorcraft_doc::corners::{convert_radii_relative, set_corners};
+use vectorcraft_doc::{Appearance, Document, Knockout, LiveCorners, LiveShape, Node, NodeId, NodeKind, OrientedBox, Scaling};
+use vectorcraft_render::effects;
+
+use super::edit::{duplicate_beside, outermost, selected_roots, selected_roots_to_transform};
+use super::opacitymask::percent;
+use super::{
+    CommandSpec, Result, Session, bad, bool_or, check_numbers, check_switches, cmd, f64_or, f64_req, has_doc, has_multi, has_selection,
+    has_selection_or_guides, ids_param, matrix_param, object_param, ok, point_param, str_param, targets,
+};
+use crate::{EngineError, LastTransform};
+
+mod align;
+mod arrange;
+mod bounds;
+mod commands;
+mod compound;
+mod contact;
+mod optical_center;
+mod pixelgrid;
+mod props;
+mod shape;
+mod spans;
+mod transform;
+
+pub(crate) use align::{PlacedAnchors, align_direction, align_shift, choice, placed_anchors};
+pub(crate) use arrange::group_nodes;
+pub use arrange::selection_has_ungroup_target;
+pub(crate) use bounds::{bounds_rewrite, object_bounds_transform, object_bounds_transform_keeping, refit_drawn};
+pub use commands::specs;
+pub(crate) use compound::refresh_positional_masks;
+pub use compound::selection_has_clipping_release_target;
+pub(super) use compound::{as_clipping_path, copy_transparency, is_clipping_path_kind, make_clipping_path, release_clip};
+pub(crate) use pixelgrid::{
+    align_new_object, aligned_symbol_transforms, aligned_symbols, can_align, keep_aligned_in, keep_aligned_in_with, keep_compound_aligned,
+    keep_pixel_aligned, keep_symbol_instances_aligned, refresh as refresh_pixel_aligned, resnap, snap_if_aligned, snap_symbol_art, snaps_after_edit,
+};
+pub(crate) use props::check_props;
+pub(super) use shape::{needs_recut, recut, same_corner_anchor, same_pie_angles};
+pub(crate) use transform::{
+    apply_move, nudge_step, preview_copies, scaling, transform_node, transform_patterns, transform_with_snap_warning, transforms_objects,
+};
+pub use transform::{reflect_axis, scale_factors, shear_tangent};
