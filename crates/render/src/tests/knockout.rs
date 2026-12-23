@@ -1,0 +1,636 @@
+//! Knockout groups, the knockout shape and the page group (Transparency panel).
+
+use crate::*;
+use craft_geom::shapes;
+use vectorcraft_color::{BlendMode as Blend, Color, Paint};
+use vectorcraft_doc::{Appearance, Knockout, LayerColor, Node, NodeKind};
+
+/// A 50% opaque rectangle: red at 10..60, blue at 40..90 (they overlap at 40..60).
+fn half(d: &mut Document, x: f64, rgb: (f32, f32, f32)) -> Node {
+    let id = d.alloc_id();
+    let mut n = Node::path(
+        id,
+        shapes::rectangle(Rect::new(x, 10.0, x + 50.0, 90.0)),
+        Appearance::basic(Paint::solid(Color::rgb(rgb.0, rgb.1, rgb.2)), Paint::None, 0.0),
+    );
+    n.opacity = 0.5;
+    n
+}
+
+/// A document whose layer holds a group (`knockout`) of a 50% red and a 50% blue rectangle,
+/// after `tweak` adjusts the group.
+fn doc(knockout: Knockout, tweak: impl FnOnce(&mut Document, &mut Node)) -> Document {
+    let mut d = Document::new(100.0, 100.0);
+    let red = half(&mut d, 10.0, (1.0, 0.0, 0.0));
+    let blue = half(&mut d, 40.0, (0.0, 0.0, 1.0));
+    let id = d.alloc_id();
+    let mut g = Node::group(id, vec![Arc::new(red), Arc::new(blue)]);
+    g.knockout = knockout;
+    tweak(&mut d, &mut g);
+    d.insert(Some(d.layers[0].id), 0, g).unwrap();
+    d
+}
+
+fn render(d: &Document) -> Rendered {
+    Renderer::new().render(d, 100, 100, Affine::IDENTITY, &RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() })
+}
+
+fn close(a: [u8; 4], b: [u8; 4]) -> bool {
+    a.iter().zip(b).all(|(x, y)| (*x as i32 - y as i32).abs() <= 3)
+}
+
+const BLUE_OVER_WHITE: [u8; 4] = [128, 128, 255, 255];
+/// 50% blue over 50% red over white.
+const BLUE_OVER_RED: [u8; 4] = [128, 64, 191, 255];
+/// The overlap with half of the red knocked out by an opaque blue: 0.5 · (50% red over white) +
+/// 0.5 · blue (for Normal blending, the same as 50% blue over the red).
+const HALF_KNOCKED: [u8; 4] = [128, 64, 191, 255];
+
+#[test]
+fn knockout_group_shows_the_top_object_over_the_backdrop() {
+    let on = render(&doc(Knockout::On, |_, _| {}));
+    assert!(close(on.pixel(50, 50), BLUE_OVER_WHITE), "overlap: {:?}", on.pixel(50, 50));
+    assert!(close(on.pixel(20, 50), [255, 128, 128, 255]), "red alone: {:?}", on.pixel(20, 50));
+    for k in [Knockout::Off, Knockout::Neutral] {
+        let r = render(&doc(k, |_, _| {}));
+        assert!(close(r.pixel(50, 50), BLUE_OVER_RED), "{k:?}: {:?}", r.pixel(50, 50));
+    }
+}
+
+#[test]
+fn opacity_defines_the_knockout_shape() {
+    // The blue object's 50% opacity knocks out only half of the red below it.
+    let r = render(&doc(Knockout::On, |_, g| {
+        let blue = Arc::make_mut(&mut g.children_mut().unwrap()[1]);
+        blue.knockout_shape = true;
+    }));
+    assert!(close(r.pixel(50, 50), HALF_KNOCKED), "{:?}", r.pixel(50, 50));
+    // Its opacity mask counts too when it defines the shape, and is ignored otherwise.
+    for shape in [false, true] {
+        let r = render(&doc(Knockout::On, |d, g| {
+            let id = d.alloc_id();
+            let white = Node::path(
+                id,
+                shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)),
+                Appearance::basic(Paint::solid(Color::rgb(0.5, 0.5, 0.5)), Paint::None, 0.0),
+            );
+            let blue = Arc::make_mut(&mut g.children_mut().unwrap()[1]);
+            blue.opacity = 1.0;
+            blue.knockout_shape = shape;
+            blue.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(white, true)));
+        }));
+        let want = if shape { HALF_KNOCKED } else { BLUE_OVER_WHITE };
+        // A mid-grey mask is ~50% (luminance 0.5, not gamma-corrected): allow a little more slack.
+        let px = r.pixel(50, 50);
+        assert!(px.iter().zip(want).all(|(a, b)| (*a as i32 - b as i32).abs() <= 6), "shape {shape}: {px:?}");
+    }
+}
+
+#[test]
+fn neutral_groups_pass_knockout_through() {
+    // Red and blue in a neutral group inside a knockout group knock each other out…
+    let nested = |inner: Knockout| {
+        doc(Knockout::On, |d, g| {
+            let children = std::mem::take(g.children_mut().unwrap());
+            let mut inner_group = Node::group(d.alloc_id(), children);
+            inner_group.knockout = inner;
+            *g.children_mut().unwrap() = vec![Arc::new(inner_group)];
+        })
+    };
+    assert!(close(render(&nested(Knockout::Neutral)).pixel(50, 50), BLUE_OVER_WHITE));
+    // …an Off group's do not…
+    assert!(close(render(&nested(Knockout::Off)).pixel(50, 50), BLUE_OVER_RED));
+    // …and with no knockout group around it, a neutral group knocks out nothing.
+    let mut plain = nested(Knockout::Neutral);
+    Arc::make_mut(&mut Arc::make_mut(&mut plain.layers[0]).children_mut().unwrap()[0]).knockout = Knockout::Neutral;
+    assert!(close(render(&plain).pixel(50, 50), BLUE_OVER_RED));
+}
+
+#[test]
+fn page_knockout_and_isolated_blending() {
+    // Page Knockout Group: the neutral layer passes its objects through to the page.
+    let mut d = doc(Knockout::Neutral, |_, _| {});
+    d.page_knockout = true;
+    assert!(close(render(&d).pixel(50, 50), BLUE_OVER_WHITE), "{:?}", render(&d).pixel(50, 50));
+    // A layer set to Off keeps its objects from knocking each other out.
+    Arc::make_mut(&mut d.layers[0]).knockout = Knockout::Off;
+    assert!(close(render(&d).pixel(50, 50), BLUE_OVER_RED));
+
+    // A Difference object on the bare page keeps its color: the background goes under the
+    // finished art (#6125), with Page Isolated Blending or without it.
+    let mut d = Document::new(100.0, 100.0);
+    let mut red = half(&mut d, 10.0, (1.0, 0.0, 0.0));
+    red.opacity = 1.0;
+    red.blend = Blend::Difference;
+    d.insert(Some(d.layers[0].id), 0, red).unwrap();
+    assert!(close(render(&d).pixel(30, 50), [255, 0, 0, 255]), "the bare page: {:?}", render(&d).pixel(30, 50));
+    d.page_isolate = true;
+    assert!(close(render(&d).pixel(30, 50), [255, 0, 0, 255]), "isolated: {:?}", render(&d).pixel(30, 50));
+    // A white object under it is art: the Difference object inverts it.
+    let id = d.alloc_id();
+    let white = Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+    d.insert(Some(d.layers[0].id), 0, white).unwrap();
+    assert!(close(render(&d).pixel(30, 50), [0, 255, 255, 255]), "inverts the white object: {:?}", render(&d).pixel(30, 50));
+}
+
+/// On a white or blue background, every blend mode on the bare page gives the transparent
+/// render over that color (#6125).
+#[test]
+fn no_blend_mode_reads_the_background() {
+    for mode in Blend::ALL {
+        let mut d = Document::new(100.0, 100.0);
+        let mut red = half(&mut d, 10.0, (1.0, 0.0, 0.0));
+        red.blend = mode;
+        d.insert(Some(d.layers[0].id), 0, red).unwrap();
+        let clear = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default()).pixel(30, 50);
+        for bg in [[255, 255, 255, 255], [0, 0, 255, 255]] {
+            let got =
+                Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &RenderOptions { background: Some(bg), ..Default::default() }).pixel(30, 50);
+            let a = i32::from(clear[3]);
+            let want = [0, 1, 2].map(|c| (i32::from(clear[c]) * a + i32::from(bg[c]) * (255 - a)) / 255);
+            assert!((0..3).all(|c| (i32::from(got[c]) - want[c]).abs() <= 3) && got[3] == 255, "{mode:?} on {bg:?}: {got:?}, want {want:?}");
+        }
+    }
+}
+
+/// Premultiplied pixels of alpha 0, 128 and 255 over backgrounds of alpha 0, 128 and 255.
+#[test]
+fn over_background_composites_premultiplied_pixels() {
+    let over = |p: [u8; 4], a: u8| {
+        let mut px = p.to_vec();
+        crate::renderer::over_background(&mut px, [200, 100, 0, a]);
+        [px[0], px[1], px[2], px[3]]
+    };
+    const CLEAR: [u8; 4] = [0; 4];
+    const HALF: [u8; 4] = [64, 10, 100, 128];
+    const SOLID: [u8; 4] = [9, 8, 7, 255];
+    assert_eq!(over(CLEAR, 0), CLEAR);
+    assert_eq!(over(HALF, 0), HALF);
+    assert_eq!(over(SOLID, 0), SOLID);
+    assert_eq!(over(CLEAR, 128), [100, 50, 0, 128]);
+    assert_eq!(over(HALF, 128), [114, 35, 100, 192]);
+    assert_eq!(over(SOLID, 128), SOLID);
+    assert_eq!(over(CLEAR, 255), [200, 100, 0, 255]);
+    assert_eq!(over(HALF, 255), [164, 60, 100, 255]);
+    assert_eq!(over(SOLID, 255), SOLID);
+}
+
+#[test]
+fn page_knockout_looks_the_same_when_another_object_blends() {
+    // With Page Knockout Group on, a Multiply square on the page makes the renderer draw the page
+    // over a copy of what is below it (white, or nothing). Four objects knock out part of the
+    // orange page: a blue square whose left edge covers half of pixel column 10, a 50% blue square
+    // whose opacity defines its knockout shape, a 50% blue square, and an isolated group of a green
+    // square and a 50% group holding a Multiply square, which draws its middle half transparent.
+    // Each looks the same with and without the Multiply square.
+    let rect = |d: &mut Document, r: Rect, (red, green, blue): (f32, f32, f32)| {
+        Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::rgb(red, green, blue)), Paint::None, 0.0))
+    };
+    let page = |blending: bool| {
+        let mut d = Document::new(100.0, 100.0);
+        d.page_knockout = true;
+        let orange = rect(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), (0.8, 0.6, 0.2));
+        let edge = rect(&mut d, Rect::new(10.5, 10.0, 30.5, 30.0), (0.1, 0.3, 0.9));
+        let mut shaped = rect(&mut d, Rect::new(40.0, 10.0, 60.0, 30.0), (0.1, 0.3, 0.9));
+        (shaped.opacity, shaped.knockout_shape) = (0.5, true);
+        let mut translucent = rect(&mut d, Rect::new(70.0, 10.0, 90.0, 30.0), (0.1, 0.3, 0.9));
+        translucent.opacity = 0.5;
+        let green = rect(&mut d, Rect::new(10.0, 40.0, 60.0, 90.0), (0.2, 0.9, 0.4));
+        let mut multiply = rect(&mut d, Rect::new(20.0, 50.0, 50.0, 80.0), (0.5, 0.5, 1.0));
+        multiply.blend = Blend::Multiply;
+        let mut inner = Node::group(d.alloc_id(), vec![Arc::new(multiply)]);
+        inner.opacity = 0.5;
+        let mut isolated = Node::group(d.alloc_id(), vec![Arc::new(green), Arc::new(inner)]);
+        isolated.isolate = true;
+        let mut objects = vec![orange, edge, shaped, translucent, isolated];
+        if blending {
+            let mut other = rect(&mut d, Rect::new(70.0, 70.0, 90.0, 90.0), (0.5, 0.5, 1.0));
+            other.blend = Blend::Multiply;
+            objects.push(other);
+        }
+        let l = d.layers[0].id;
+        for n in objects {
+            d.insert(Some(l), usize::MAX, n).unwrap();
+        }
+        d
+    };
+    // Half of the orange stays and blue takes the other half: 0.5 · orange + 0.5 · blue. The 50%
+    // square knocks out all of the orange and shows over what is below the page: 0.5 · white +
+    // 0.5 · blue, or blue at 50% over nothing.
+    let half_blue = [115, 115, 140, 255];
+    for (below, half_square) in [(Some([255, 255, 255, 255]), [140, 166, 242, 255]), (None, [26, 77, 230, 128])] {
+        let opts = RenderOptions { background: below, ..Default::default() };
+        let draw = |d: &Document| Renderer::new().render(d, 100, 100, Affine::IDENTITY, &opts);
+        let (plain, blending) = (draw(&page(false)), draw(&page(true)));
+        let cases = [("half-covered edge", 10, 20, half_blue), ("knockout shape", 50, 20, half_blue), ("50%", 80, 20, half_square)];
+        for (what, x, y, want) in cases {
+            for r in [&plain, &blending] {
+                assert!(close(r.pixel(x, y), want), "{what} over {below:?}: {:?}", r.pixel(x, y));
+            }
+        }
+        let (a, b) = (plain.pixel(35, 65), blending.pixel(35, 65));
+        assert!(close(a, b), "the group's middle over {below:?}: {a:?} alone, {b:?} with the Multiply square");
+    }
+}
+
+#[test]
+fn opaque_knockout_fills_keep_pixels_without_per_element_backdrop_rasters() {
+    // Fractional curved edges and holes exercise coverage, not just opaque interiors. A disabled
+    // mask is visually neutral and keeps the general knockout path as an oracle, without adding
+    // another compositing layer or rounding step to each fill.
+    for precise in [false, true] {
+        for (anti_alias, supersample) in [(AntiAlias::Art, false), (AntiAlias::Art, true), (AntiAlias::None, false)] {
+            for copy_backdrop in [false, true] {
+                let make = |reference: bool| {
+                    let mut d = Document::new(80.0, 60.0);
+                    let mut members = Vec::new();
+                    for i in 0..12 {
+                        let outer = shapes::ellipse(Rect::new(2.3 + f64::from(i), 3.7, 65.4, 53.2));
+                        let inner = shapes::ellipse(Rect::new(20.2, 20.8, 40.6, 38.1));
+                        let child = Node::path(d.alloc_id(), inner, Appearance::default());
+                        let first = Node::path(d.alloc_id(), outer, Appearance::default());
+                        let mut n = if i % 2 == 0 {
+                            Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(first), Arc::new(child)], rule: FillRule::EvenOdd })
+                        } else {
+                            first
+                        };
+                        n.appearance = Appearance::basic(Paint::solid(Color::rgb(i as f32 / 12.0, 0.3, 0.7)), Paint::None, 0.0).into();
+                        if reference {
+                            let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 60.0)), Appearance::default());
+                            let mut mask = vectorcraft_doc::OpacityMask::new(art, false);
+                            mask.disabled = true;
+                            n.extras_mut().mask = Some(Box::new(mask));
+                        }
+                        members.push(Arc::new(n));
+                    }
+                    if copy_backdrop {
+                        let mut blend = half(&mut d, 70.0, (0.5, 0.5, 0.5));
+                        blend.blend = Blend::Multiply;
+                        members.push(Arc::new(blend));
+                    }
+                    let mut g = Node::group(d.alloc_id(), members);
+                    g.knockout = Knockout::On;
+                    g.opacity = 0.5;
+                    d.insert(Some(d.layers[0].id), 0, g).unwrap();
+                    d
+                };
+                let opts = RenderOptions { background: Some([190, 210, 230, 255]), precise, anti_alias, supersample, ..Default::default() };
+                let draw = |reference| {
+                    crate::group::PIXELS_DRAWN.with(|n| n.set(0));
+                    let mut r = Renderer::new();
+                    r.threads = 0;
+                    let img = r.render(&make(reference), 80, 60, Affine::IDENTITY, &opts);
+                    let pixels = crate::group::PIXELS_DRAWN.with(|n| n.get());
+                    (img, pixels, r.stats.drawn)
+                };
+                let (fast, fast_pixels, fast_draws) = draw(false);
+                let (reference, reference_pixels, reference_draws) = draw(true);
+                assert!(fast.pixels == reference.pixels, "precise={precise}, aa={anti_alias:?}, supersample={supersample}, backdrop={copy_backdrop}");
+                if anti_alias == AntiAlias::None || supersample {
+                    assert!(fast_draws < reference_draws, "opaque elements should draw once");
+                    if copy_backdrop {
+                        assert!(fast_pixels < reference_pixels, "opaque elements should not rasterize a backdrop per element");
+                    }
+                } else {
+                    assert_eq!(fast_draws, reference_draws, "analytical AA must keep its rounding");
+                    assert_eq!(fast_pixels, reference_pixels);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn translucent_knockout_objects_and_fills_keep_their_compositing() {
+    for fill_opacity in [false, true] {
+        let d = doc(Knockout::On, |_, g| {
+            if fill_opacity {
+                for n in g.children_mut().unwrap() {
+                    let n = Arc::make_mut(n);
+                    n.opacity = 1.0;
+                    for item in &mut n.appearance.items {
+                        if let vectorcraft_doc::AppearanceItem::Fill(fill) = item {
+                            fill.opacity = 0.5;
+                        }
+                    }
+                }
+            }
+        });
+        let opts = RenderOptions { anti_alias: AntiAlias::None, background: Some([255; 4]), ..Default::default() };
+        let mut renderer = Renderer::new();
+        let r = renderer.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        // Object opacity is ignored by its knockout shape; a fill's own opacity is retained.
+        let want = if fill_opacity { BLUE_OVER_RED } else { BLUE_OVER_WHITE };
+        assert!(close(r.pixel(50, 50), want), "fill opacity={fill_opacity}: {:?}", r.pixel(50, 50));
+        let nodes = d.layers.iter().map(|n| n.count()).sum::<usize>();
+        assert!(renderer.stats.drawn > nodes, "translucent elements keep the separate knockout passes");
+    }
+}
+
+fn square(d: &mut Document, r: Rect, c: [f32; 3]) -> Node {
+    Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::rgb(c[0], c[1], c[2])), Paint::None, 0.0))
+}
+
+fn group_of(d: &mut Document, knockout: Knockout, children: Vec<Node>) -> Node {
+    let mut g = Node::group(d.alloc_id(), children.into_iter().map(Arc::new).collect());
+    g.knockout = knockout;
+    g
+}
+
+/// Give `n` a mask that shows half of it.
+fn half_mask(d: &mut Document, n: &mut Node) {
+    let gray = square(d, Rect::new(0.0, 0.0, 100.0, 100.0), [0.5; 3]);
+    n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(gray, true)));
+}
+
+type Tweak = fn(&mut Document, &mut Node);
+
+/// `n` inside `levels` knockout groups set up by `tweak`, each with a green square at the left
+/// edge below what it holds.
+fn in_knockout_groups(d: &mut Document, mut n: Node, levels: usize, tweak: Tweak) -> Node {
+    for _ in 0..levels {
+        let below = square(d, Rect::new(0.0, 0.0, 5.0, 100.0), [0.0, 1.0, 0.0]);
+        n = group_of(d, Knockout::On, vec![below, n]);
+        tweak(d, &mut n);
+    }
+    n
+}
+
+/// A document of the art `make` builds, and what drawing it on white shows and counts.
+fn draw_new(make: impl FnOnce(&mut Document) -> Node) -> (Rendered, usize) {
+    let mut d = Document::new(100.0, 100.0);
+    let n = make(&mut d);
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let mut r = Renderer::new();
+    let shown = r.render(&d, 100, 100, Affine::IDENTITY, &RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() });
+    (shown, r.stats.drawn)
+}
+
+/// Isolated Multiply group holding an orange square below a knockout group of a red square and
+/// a Multiply group of a violet one set up by `tweak`, inside `levels` pairs of a knockout group
+/// and an isolated Multiply group. Every knockout group in it is drawn over a copy of its backdrop.
+fn blending_knockouts(d: &mut Document, levels: usize, tweak: Tweak) -> Node {
+    let cell = Rect::new(40.0, 40.0, 60.0, 60.0);
+    let (orange, red) = (square(d, cell, ORANGE), square(d, cell, [1.0, 0.0, 0.0]));
+    let violet = square(d, cell, VIOLET);
+    let violet = group_of(d, Knockout::Off, vec![violet]);
+    let mut violet = group_of(d, Knockout::Off, vec![violet]);
+    violet.blend = Blend::Multiply;
+    tweak(d, &mut violet);
+    let knockout = group_of(d, Knockout::On, vec![red, violet]);
+    in_blending_groups(d, vec![orange, knockout], levels)
+}
+
+/// Isolated Multiply group of `children` inside `levels` pairs of a knockout group and an isolated
+/// Multiply group.
+fn in_blending_groups(d: &mut Document, children: Vec<Node>, levels: usize) -> Node {
+    let mut n = group_of(d, Knockout::Off, children);
+    (n.blend, n.isolate) = (Blend::Multiply, true);
+    for _ in 0..levels {
+        let knockout = group_of(d, Knockout::On, vec![n]);
+        n = group_of(d, Knockout::Off, vec![knockout]);
+        (n.blend, n.isolate) = (Blend::Multiply, true);
+    }
+    n
+}
+
+const ORANGE: [f32; 3] = [1.0, 0.6, 0.2];
+const VIOLET: [f32; 3] = [0.6, 0.5, 1.0];
+
+/// How many of the three color channels of `px` are within 6 of `want`.
+fn channels_near(px: [u8; 4], want: [i32; 3]) -> usize {
+    want.iter().zip(px).filter(|&(a, b)| (a - i32::from(b)).abs() <= 6).count()
+}
+
+/// Each knockout group around deeply nested ones adds the same number of draws, whatever is
+/// around it: the work grows with the depth, not as a power of it.
+#[test]
+fn nested_knockout_groups_draw_in_proportion_to_their_depth() {
+    let plain: Tweak = |_, _| {};
+    let half: Tweak = |_, g| g.opacity = 0.5;
+    let masked: Tweak = half_mask;
+    let shaped: Tweak = |_, g| (g.opacity, g.knockout_shape) = (0.5, true);
+    for (what, tweak) in [("plain", plain), ("half opaque", half), ("masked", masked), ("defining their shape", shaped)] {
+        let drawn = |levels| {
+            draw_new(|d| {
+                // Small bounds keep the counted draws within the offscreen budget at every depth.
+                let blue = square(d, Rect::new(10.0, 46.0, 20.0, 54.0), [0.0, 0.0, 1.0]);
+                in_knockout_groups(d, blue, levels, tweak)
+            })
+            .1
+        };
+        let [a, b, c] = [6, 9, 12].map(drawn);
+        assert!(a < b, "{what}: {a}, {b}");
+        assert_eq!(c - b, b - a, "{what}: {a}, {b}, {c} objects drawn");
+    }
+    let [a, b, c] = [5, 6, 7].map(|levels| draw_new(|d| blending_knockouts(d, levels, plain)).1);
+    assert!(a < b, "blending: {a}, {b}");
+    assert_eq!(c - b, b - a, "blending: {a}, {b}, {c} objects drawn");
+}
+
+#[test]
+fn deeply_nested_translucent_knockouts_release_offscreen_pixels() {
+    let mut d = Document::new(100.0, 100.0);
+    let blue = square(&mut d, Rect::new(10.0, 10.0, 90.0, 90.0), [0.0, 0.0, 1.0]);
+    let n = in_knockout_groups(&mut d, blue, 12, |_, g| g.opacity = 0.5);
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let mut renderer = Renderer::new();
+    renderer.render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default());
+    assert_eq!(renderer.offscreen_live, 0);
+}
+
+/// A group of a blue square over a red one, both opaque, knocks out the same inside seven more
+/// knockout groups as on its own, whatever its opacity, mask and Define Knockout Shape are.
+#[test]
+fn deeply_nested_knockout_groups_look_as_they_do_alone() {
+    let plain: Tweak = |_, _| {};
+    let half: Tweak = |_, g| g.opacity = 0.5;
+    let half_shape: Tweak = |_, g| (g.opacity, g.knockout_shape) = (0.5, true);
+    let masked: Tweak = half_mask;
+    let masked_shape: Tweak = |d, g| {
+        half_mask(d, g);
+        g.knockout_shape = true;
+    };
+    let hidden: Tweak = |_, g| g.opacity = 0.0;
+    for (what, tweak, want) in [
+        ("plain", plain, [0, 0, 255, 255]),
+        ("half opaque", half, BLUE_OVER_WHITE),
+        ("half opaque, defining the shape", half_shape, [128, 0, 128, 255]),
+        ("masked", masked, BLUE_OVER_WHITE),
+        ("masked, defining the shape", masked_shape, [128, 0, 128, 255]),
+        ("0%", hidden, [255, 255, 255, 255]),
+    ] {
+        for levels in [0, 7] {
+            let (r, _) = draw_new(|d| {
+                let red = square(d, Rect::new(10.0, 10.0, 60.0, 90.0), [1.0, 0.0, 0.0]);
+                let blue = square(d, Rect::new(40.0, 10.0, 90.0, 90.0), [0.0, 0.0, 1.0]);
+                let blue = group_of(d, Knockout::Off, vec![blue]);
+                let mut blue = group_of(d, Knockout::Off, vec![blue]);
+                tweak(d, &mut blue);
+                let pair = group_of(d, Knockout::On, vec![red, blue]);
+                in_knockout_groups(d, pair, levels, plain)
+            });
+            let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(a, b)| (i32::from(*a) - i32::from(b)).abs() <= 6);
+            assert!(near(r.pixel(50, 50), want), "{what}, {levels} around: {:?}, want {want:?}", r.pixel(50, 50));
+            assert!(near(r.pixel(20, 50), [255, 0, 0, 255]), "{what}, {levels} around, red alone: {:?}", r.pixel(20, 50));
+        }
+    }
+}
+
+#[test]
+fn deeply_nested_knockout_layers_in_outline_ignore_opacity() {
+    let plain: Tweak = |_, _| {};
+    let [shallow, deep] = [0, 7].map(|levels| {
+        draw_new(|d| {
+            let blue = square(d, Rect::new(10.5, 10.5, 90.5, 90.5), [0.0, 0.0, 1.0]);
+            let mut layer = Node::layer(d.alloc_id(), "Outline", LayerColor::Preset(1));
+            layer.opacity = 0.5;
+            if let NodeKind::Layer { preview, children, .. } = &mut layer.kind {
+                *preview = false;
+                children.push(Arc::new(blue));
+            }
+            let g = group_of(d, Knockout::On, vec![layer]);
+            in_knockout_groups(d, g, levels, plain)
+        })
+        .0
+        .pixel(10, 50)
+    });
+    assert_ne!(shallow, [255; 4], "the outline is visible");
+    assert!(close(shallow, deep), "shallow: {shallow:?}, deep: {deep:?}");
+}
+
+/// Members of a masked element of a deeply nested knockout group blend with each other: a violet
+/// Multiply square in a half opaque group multiplies with the orange square below that group.
+#[test]
+fn members_of_deeply_nested_masked_elements_blend_with_each_other() {
+    // Half of orange, half of orange times violet, all of it half masked over white.
+    let want = [0, 1, 2].map(|i| (255.0 * (1.0 + ORANGE[i] * (1.0 + VIOLET[i]) / 2.0) / 2.0).round() as i32);
+    for levels in [0, 7] {
+        let (r, _) = draw_new(|d| {
+            let cell = Rect::new(40.0, 40.0, 60.0, 60.0);
+            let (red, orange) = (square(d, cell, [1.0, 0.0, 0.0]), square(d, cell, ORANGE));
+            let mut violet = square(d, cell, VIOLET);
+            violet.blend = Blend::Multiply;
+            let mut half = group_of(d, Knockout::Off, vec![violet]);
+            half.opacity = 0.5;
+            let mut masked = group_of(d, Knockout::Off, vec![orange, half]);
+            half_mask(d, &mut masked);
+            let pair = group_of(d, Knockout::On, vec![red, masked]);
+            in_knockout_groups(d, pair, levels, |_, _| {})
+        });
+        let px = r.pixel(50, 50);
+        assert_eq!(channels_near(px, want), 3, "{levels} around: {px:?}, want {want:?}");
+    }
+}
+
+/// A Multiply element of a deeply nested knockout group drawn over a copy of its backdrop
+/// multiplies with that backdrop and knocks out the element below it. Through an opacity mask it
+/// shows over the backdrop in Normal mode, as any masked object inside a layer does.
+#[test]
+fn deeply_nested_knockout_elements_blend_with_the_backdrop() {
+    let multiplied = [0, 1, 2].map(|i| ORANGE[i] * VIOLET[i]);
+    let half: Tweak = |_, g| g.opacity = 0.5;
+    for (what, tweak, want) in [
+        ("opaque", (|_, _| {}) as Tweak, multiplied),
+        ("half opaque", half, [0, 1, 2].map(|i| (ORANGE[i] + multiplied[i]) / 2.0)),
+        ("masked", half_mask, [0, 1, 2].map(|i| (ORANGE[i] + VIOLET[i]) / 2.0)),
+    ] {
+        let want = want.map(|v| (v * 255.0).round() as i32);
+        for levels in [0, 7] {
+            let px = draw_new(|d| blending_knockouts(d, levels, tweak)).0.pixel(50, 50);
+            assert_eq!(channels_near(px, want), 3, "{what}, {levels} around: {px:?}, want {want:?}");
+        }
+    }
+}
+
+/// Type with a Multiply fill and a path with a Multiply shadow, as elements of a deeply nested
+/// knockout group, multiply with the art below that group.
+#[test]
+fn deeply_nested_type_and_shadows_blend_with_the_backdrop() {
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    let type_fill: fn(&mut Document) -> Node = |d| {
+        let style = CharStyle { size: 32.0, fill: Paint::None, ..Default::default() };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(45.0, 62.0), "I", style))));
+        let mut paint = Appearance::basic(Paint::solid(Color::rgb(VIOLET[0], VIOLET[1], VIOLET[2])), Paint::None, 0.0);
+        for item in &mut paint.items {
+            if let AppearanceItem::Fill(f) = item {
+                f.blend = Blend::Multiply;
+            }
+        }
+        n.appearance = paint.into();
+        n
+    };
+    let shadow: fn(&mut Document) -> Node = |d| {
+        let mut n = square(d, Rect::new(42.0, 48.0, 46.0, 52.0), [0.0, 1.0, 0.0]);
+        n.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "stylize.dropShadow".into(),
+            params: serde_json::json!({"mode": "multiply", "color": "#9980ff", "x": 10, "y": 0, "blur": 0, "opacity": 100}),
+            visible: true,
+        });
+        n
+    };
+    let want = [0, 1, 2].map(|i| (ORANGE[i] * VIOLET[i] * 255.0).round() as i32);
+    let multiplied = |px: [u8; 4]| channels_near(px, want) == 3;
+    for (what, element) in [("type", type_fill), ("shadow", shadow)] {
+        let [alone, deep] = [0, 5].map(|levels| {
+            draw_new(|d| {
+                let cell = Rect::new(40.0, 40.0, 60.0, 60.0);
+                let (orange, red) = (square(d, cell, ORANGE), square(d, cell, [1.0, 0.0, 0.0]));
+                // The blend mode of a member gives the knockout group a copy of its backdrop.
+                let mut corner = square(d, Rect::new(40.0, 40.0, 42.0, 42.0), VIOLET);
+                corner.blend = Blend::Multiply;
+                let element = element(d);
+                let knockout = group_of(d, Knockout::On, vec![red, corner, element]);
+                in_blending_groups(d, vec![orange, knockout], levels)
+            })
+            .0
+        });
+        let painted: Vec<_> = (44..60).flat_map(|x| (44..60).map(move |y| (x, y))).filter(|&(x, y)| multiplied(alone.pixel(x, y))).collect();
+        assert!(!painted.is_empty(), "{what}: nothing multiplies with the backdrop");
+        for (x, y) in painted {
+            assert!(multiplied(deep.pixel(x, y)), "{what} at {x}, {y}: {:?}, want {want:?}", deep.pixel(x, y));
+        }
+    }
+}
+
+#[test]
+fn deeply_nested_knockout_elements_keep_blended_guides_visible_in_separations() {
+    let proof = proof::ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() };
+    let opts = RenderOptions {
+        proof: Some(proof),
+        overprint_preview: true,
+        artboards: true,
+        color_single_plate: true,
+        guide: ([0; 3], false),
+        ..Default::default()
+    };
+    for levels in [0, 7] {
+        let mut d = Document::new_with_mode(100.0, 100.0, vectorcraft_doc::ColorMode::Cmyk);
+        let ink = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(40.0, 40.0, 60.0, 60.0)),
+            Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0),
+        );
+        let mut guide = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(45.5, 44.5, 54.5, 55.5)), Appearance::default());
+        if let NodeKind::Path { guide, .. } = &mut guide.kind {
+            *guide = true;
+        }
+        let inner = group_of(&mut d, Knockout::Off, vec![guide]);
+        let mut blended = group_of(&mut d, Knockout::Off, vec![inner]);
+        blended.blend = Blend::Multiply;
+        let knockout = group_of(&mut d, Knockout::On, vec![blended]);
+        let mut n = group_of(&mut d, Knockout::Off, vec![ink, knockout]);
+        (n.blend, n.isolate) = (Blend::Multiply, true);
+        for _ in 0..levels {
+            let knockout = group_of(&mut d, Knockout::On, vec![n]);
+            n = group_of(&mut d, Knockout::Off, vec![knockout]);
+            (n.blend, n.isolate) = (Blend::Multiply, true);
+        }
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let r = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+        let [red, green, blue, _] = r.pixel(50, 44);
+        assert!(red.max(green).max(blue) < 50, "{levels} around: the guide is black, got {red}, {green}, {blue}");
+        let [red, green, blue, _] = r.pixel(50, 50);
+        assert!(green > red + 20 && blue > red + 20, "{levels} around: the artwork shows Cyan, got {red}, {green}, {blue}");
+    }
+}
