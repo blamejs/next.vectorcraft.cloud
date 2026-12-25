@@ -1,0 +1,3 @@
+vectorcraft=a4abbdf4af191364c3a5acb661d65843c847ab90
+version=0.28.0-rc.31
+craft-fonts-ref=16bbfc3d451fad51971ca3f2a28c1e69e279b67c
