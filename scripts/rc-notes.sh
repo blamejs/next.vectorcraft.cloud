@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Print the release notes of a VectorCraft release candidate in the form of the notes GitHub
-# generates for storytold/vectorcraft releases: the pull requests merged since the previous release,
-# the new contributors among their authors, and a link to the full comparison.
+# Print the release notes of a VectorCraft release candidate: the pull requests merged since the
+# previous candidate, then, in the form of the notes GitHub generates for storytold/vectorcraft
+# releases, the pull requests merged since the previous release, the new contributors among their
+# authors, and a link to the full comparison.
 #
 # Usage: scripts/rc-notes.sh <vectorcraft-commit> <version> [<previous-tag>]
 #
@@ -12,26 +13,35 @@
 #                         prerelease and does not already contain the commit; with no such
 #                         release, the notes are only a link to the commit's history)
 #
+# The previous candidate is the published X.Y.Z-rc.M release of blamejs/next.vectorcraft.cloud with
+# the highest M below N, drafts left out. Its VectorCraft commit is the one the first line of its
+# notes names after "built from". Its section holds the pull requests of the full list whose merge
+# commit is not in that candidate. There is no such section when no candidate comes before N, when
+# its notes name no commit, or when that commit is not an ancestor of <vectorcraft-commit>.
+#
+# Both lists have the newest pull request first, by merge time, then by number.
+#
 # As in GitHub's generated notes:
-# - A pull request is listed when its merge commit is in GitHub's comparison
-#   <previous-tag>...<commit>. Pull requests merged together in one batch share the
-#   batch's merge commit. The list is ordered by merge time, then by number.
+# - A pull request is listed when its merge commit is in the comparison <previous-tag>...<commit>.
+#   Pull requests merged together in one batch share the batch's merge commit.
 # - A bot's login ends in [bot], and a deleted account shows as ghost.
 # - An author is a new contributor when none of their merged pull requests is missing from the list,
 #   pull requests merged after the commit included. Notes made later for the same commit can
 #   therefore credit fewer new contributors, as GitHub's do.
-# - A comparison of more than 5,000 commits lists only the pull requests of its first 5,000, with
-#   no mark in the notes.
-# Unlike GitHub's notes, each listed pull request whose body lists the pull requests it lands (a line
+# Unlike GitHub's notes, which read only the first 5,000 commits of a comparison, the notes cover
+# all of its commits. Each listed pull request whose body lists the pull requests it lands (a line
 # "Lands N approved pull request(s) together." followed by one
 # - [vectorcraft#N](https://github.com/storytold/vectorcraft/pull/N) line each) is followed by an
 # indented "lands:" line for each of them, with its title, author and link. A landed number that is
 # not a pull request gets the link only, and a warning.
-# The list ends early, with a line that says so, when the notes would pass GitHub's limit of
-# 125,000 characters for a release body, or RC_NOTES_LIMIT characters when that is set.
+# When the notes would pass GitHub's limit of 125,000 characters for a release body, or
+# RC_NOTES_LIMIT characters when that is set, the oldest pull requests of the full list are left
+# out, then the oldest new contributors, then the oldest pull requests of the first section. A line
+# in each shortened section says how many are missing and links to the full comparison.
 #
-# The script reads public data through an authenticated gh (GH_TOKEN in CI). It prints the notes to
-# stdout only when every request succeeded.
+# The script reads public data through an authenticated gh (GH_TOKEN in CI) and fetches VectorCraft's
+# commit history, without its files, with git. It prints the notes to stdout only when every request
+# succeeded.
 # The $ names in single quotes are GraphQL and jq variables:
 # shellcheck disable=SC2016
 set -euo pipefail
@@ -39,8 +49,8 @@ set -euo pipefail
 upstream=storytold/vectorcraft
 owner=${upstream%/*}
 name=${upstream#*/}
+candidates=blamejs/next.vectorcraft.cloud
 limit=${RC_NOTES_LIMIT-125000}
-max_commits=5000
 
 [[ $# -ge 2 && $# -le 3 ]] || { echo "usage: scripts/rc-notes.sh <vectorcraft-commit> <version> [<previous-tag>]" >&2; exit 2; }
 source=$1
@@ -115,35 +125,54 @@ fi
 echo "Listing the pull requests from $prev to $source" >&2
 prev_url=$(url_part "$prev")
 
-# The first 5,000 commits of the comparison, with their committer times.
-: >"$work/commits"
-page=1
-while :; do
-  gh api "repos/$upstream/compare/$prev_url...$source?per_page=100&page=$page" \
-    --jq '"total \(.total_commits)", (.commits[] | "\(.sha) \(.commit.committer.date | fromdate)")' >"$work/page" || {
-    echo "could not compare $prev with $source in $upstream" >&2; exit 1
-  }
-  total=$(awk '$1 == "total" { print $2; exit }' "$work/page")
-  [[ $total =~ ^[0-9]+$ ]] || { echo "the comparison of $prev with $source gave no commit count" >&2; exit 1; }
-  awk '$1 != "total"' "$work/page" >>"$work/commits"
-  want=$((total < max_commits ? total : max_commits))
-  have=$(wc -l <"$work/commits")
-  ((have < want)) || break
-  ((have == page * 100)) || { echo "the comparison of $prev with $source listed $have of its $total commits" >&2; exit 1; }
-  page=$((page + 1))
-done
-if ((total > max_commits)); then
-  echo "warning: the comparison has $total commits; as in GitHub's notes, only the pull requests of the first $max_commits are listed" >&2
-fi
-head -n "$max_commits" "$work/commits" >"$work/kept"
-awk '{ print $1 }' "$work/kept" >"$work/shas"
-changelog="**Full Changelog**: https://github.com/$upstream/compare/$prev_url...$source"
+# The commits of the comparison, with their committer times. They come from the commit history,
+# fetched without files, because GitHub's compare endpoint lists at most 10,000 commits and does not
+# say when there are more.
+upstream_git() {
+  GIT_TERMINAL_PROMPT=0 git --git-dir="$work/history" -c gc.auto=0 -c maintenance.auto=false "$@" </dev/null
+}
+git init --quiet --bare "$work/history" </dev/null
+upstream_git fetch --quiet --no-tags --filter=tree:0 "https://github.com/$upstream.git" \
+  "$source" "refs/tags/$prev:refs/tags/$prev" || { echo "could not fetch the history of $upstream" >&2; exit 1; }
+upstream_git log --format='%H %ct' "refs/tags/$prev..$source" >"$work/commits"
+awk '{ print $1 }' "$work/commits" >"$work/shas"
+compare_url="https://github.com/$upstream/compare/$prev_url...$source"
+changelog="**Full Changelog**: $compare_url"
 [[ -s $work/shas ]] || print_only "$changelog"
+
+# The previous candidate and the commits it does not have.
+gh api --paginate "repos/$candidates/releases?per_page=100" \
+  --jq '.[] | [.draft, .tag_name, (.body // "" | split("\n")[0])] | @tsv' >"$work/candidates" || {
+  echo "could not list the releases of $candidates" >&2; exit 1
+}
+built_from="built from https://github\.com/$upstream/commit/([0-9a-f]{40})"
+number=0
+candidate_source=
+while IFS=$tab read -r draft tag line; do
+  [[ $draft == false && $tag == "v$base-rc."* ]] || continue
+  rc=${tag#"v$base-rc."}
+  [[ $rc =~ ^[1-9][0-9]*$ ]] || continue
+  ((rc < ${version##*.} && rc > number)) || continue
+  number=$rc
+  if [[ $line =~ $built_from ]]; then candidate_source=${BASH_REMATCH[1]}; else candidate_source=; fi
+done <"$work/candidates"
+candidate=
+if ((number > 0)); then
+  upstream_git rev-list "$source" >"$work/ancestors"
+  if [[ -z $candidate_source ]]; then
+    echo "warning: the notes of $base-rc.$number name no VectorCraft commit, so the changes since it are not listed" >&2
+  elif ! grep -qxF "$candidate_source" "$work/ancestors"; then
+    echo "warning: $base-rc.$number was built from $candidate_source, which is not an ancestor of $source, so the changes since it are not listed" >&2
+  else
+    candidate=$base-rc.$number
+    upstream_git rev-list "$candidate_source..$source" >"$work/candidate-shas"
+  fi
+fi
 
 # Every merged pull request updated since a day before the oldest of those commits. A pull request
 # is merged no earlier than its merge commit was committed, and updated no earlier than it was
 # merged. A second pass reads the pull requests updated while the first one ran.
-oldest=$(awk 'NR == 1 || $2 < min { min = $2 } END { print min }' "$work/kept")
+oldest=$(awk 'NR == 1 || $2 < min { min = $2 } END { print min }' "$work/commits")
 since=$(iso $((oldest - 86400)))
 started=$(iso $(($(date -u +%s) - 600)))
 # list_merged <since>: appends the merged pull requests updated at or after <since> to $work/prs.
@@ -180,13 +209,14 @@ list_merged "$started" || { echo "could not list the merged pull requests of $up
 # The second pass's copy of a pull request replaces the first's.
 awk -F '\t' 'NR == FNR { in_range[$1] = 1; next } in_range[$3] { row[$2] = $0 } END { for (n in row) print row[n] }' \
   "$work/shas" "$work/prs" | sort -t "$tab" -k1,1 -k2,2n >"$work/listed.titles"
-[[ -s $work/listed.titles ]] || print_only "$changelog"
+[[ -s $work/listed.titles || -n $candidate ]] || print_only "$changelog"
 
 # The bodies of the listed pull requests, read in one query per 50 and added to each as a seventh
 # field, escaped by @tsv.
 : >"$work/bodies"
 cut -f2 "$work/listed.titles" | split -l 50 - "$work/numbers."
 for chunk in "$work"/numbers.*; do
+  [[ -s $chunk ]] || continue
   query='query { repository(owner: "'"$owner"'", name: "'"$name"'") {'
   while read -r number; do
     query+=" p$number: pullRequest(number: $number) { number body }"
@@ -340,11 +370,12 @@ for chunk in "$work"/authors.*; do
 done
 
 # The notes. Lengths are counted in bytes, which is never less than the count in characters.
-heading="## What's Changed"
+# print_lines: the list lines of the rows of $work/listed on stdin, the newest pull request first.
 # The titles come escaped by jq's @tsv (\\, \t, \n and \r). A backslash is unescaped; a tab, line feed or
 # carriage return becomes a space, so each title stays on its own list line and cannot add lines to the notes.
 # Under a batch, an indented line names each pull request it lands, in the order of its body.
-awk -F '\t' -v repo="$upstream" '
+print_lines() {
+  sort -t "$tab" -k1,1r -k2,2nr | awk -F '\t' -v repo="$upstream" '
   function unescape(s,   out, i, c) {
     out = ""
     for (i = 1; i <= length(s); i++) {
@@ -367,14 +398,41 @@ awk -F '\t' -v repo="$upstream" '
       if (!(landed[i] in title)) printf "  * lands: https://github.com/%s/pull/%s\n", repo, landed[i]
       else printf "  * lands: %s by @%s in https://github.com/%s/pull/%s\n", unescape(title[landed[i]]), author[landed[i]], repo, landed[i]
     }
-  }' "$work/landed-info" "$work/listed" >"$work/lines"
+  }' "$work/landed-info" -
+}
+print_lines <"$work/listed" >"$work/lines"
+: >"$work/recent"
+if [[ -n $candidate ]]; then
+  awk -F '\t' 'FILENAME == ARGV[1] { recent[$1] = 1; next } recent[$3]' "$work/candidate-shas" "$work/listed" |
+    print_lines >"$work/recent"
+fi
+# print_section <name>: the entries of the section and, when some are left out, the line that says so.
+print_section() {
+  cat "$work/$1"
+  [[ -s $work/$1.omitted ]] || return 0
+  [[ ! -s $work/$1 ]] || printf '\n'
+  cat "$work/$1.omitted"
+}
 write_notes() {
-  printf '%s\n' "$heading"
-  cat "$work/lines"
+  if [[ -n $candidate ]]; then
+    printf "## What's Changed since %s\n" "$candidate"
+    if [[ -s $work/recent || -s $work/recent.omitted ]]; then
+      print_section recent
+    else
+      printf 'No pull requests were merged since %s.\n' "$candidate"
+    fi
+    printf '\n'
+  fi
+  printf "## What's Changed since %s\n" "$prev"
+  if [[ -s $work/lines || -s $work/lines.omitted ]]; then
+    print_section lines
+  else
+    printf 'No pull requests were merged since %s.\n' "$prev"
+  fi
   printf '\n'
-  if [[ -s $work/new ]]; then
+  if [[ -s $work/new || -s $work/new.omitted ]]; then
     printf '## New Contributors\n'
-    cat "$work/new"
+    print_section new
   fi
   printf '\n%s\n' "$changelog"
 }
@@ -393,25 +451,49 @@ keep_within() {
     { entry = entry $0 "\n"; size += length($0) + 1 }
     END { if (!full && size > 0) flush() }' "$1"
 }
-write_notes >"$work/notes"
-if (($(wc -c <"$work/notes") > limit)); then
-  # The pull requests are cut first. When the notes do not fit without them, the new
-  # contributors are cut as well.
-  mv "$work/lines" "$work/lines.all"
-  printf '%s\n' "_Too many changes to list here; see the full comparison below._" >"$work/lines"
-  write_notes >"$work/notes"
-  budget=$((limit - $(wc -c <"$work/notes")))
-  if ((budget >= 0)); then
-    { keep_within "$work/lines.all" "$budget"; cat "$work/lines"; } >"$work/short"
-    mv "$work/short" "$work/lines"
-  else
-    mv "$work/new" "$work/new.all"
-    : >"$work/new"
-    write_notes >"$work/notes"
-    budget=$((limit - $(wc -c <"$work/notes") - $(printf '## New Contributors\n' | wc -c)))
-    ((budget + $(printf '## New Contributors\n' | wc -c) >= 0)) || { echo "the notes do not fit in $limit characters" >&2; exit 1; }
-    ((budget <= 0)) || keep_within "$work/new.all" "$budget" >"$work/new"
+# keep_last_within <file> <bytes>: the last lines of the file that fit in <bytes>.
+keep_last_within() {
+  { printf '\n'; cat "$1"; } | tail -c $(($2 + 1)) | LC_ALL=C tail -n +2
+}
+# omission <count> <thing>: the line that says how many older entries are left out.
+omission() {
+  local verb='s are'
+  (($1 != 1)) || verb=' is'
+  printf '_%s older %s%s not listed here. See the [full comparison](%s)._\n' "$1" "$2" "$verb" "$compare_url"
+}
+entries() {
+  awk '!/^  / { n++ } END { print n + 0 }' "$1"
+}
+# shorten <section> <thing> <keeper>: when the notes are over the limit, leaves out the oldest
+# entries of the section, as few as possible.
+shorten() {
+  local file="$work/$1" total left fewer
+  [[ -s $file ]] && (($(write_notes | wc -c) > limit)) || return 0
+  total=$(entries "$file")
+  mv "$file" "$file.all"
+  fit "$total" "$@"
+  fewer=$((left - 1))
+  # The line for one missing entry fewer can be shorter, which can leave room for that entry.
+  if ((fewer > 0)); then
+    fit "$fewer" "$@"
+    ((left > fewer)) || return 0
   fi
-  write_notes >"$work/notes"
-fi
+  fit $((fewer + 1)) "$@"
+}
+# fit <count> <section> <thing> <keeper>: keeps the entries of the section that fit beside the line
+# for <count> missing entries, and sets left to the number that are left out.
+fit() {
+  local file="$work/$2" budget
+  : >"$file"
+  omission "$1" "$3" >"$file.omitted"
+  # One character is for the blank line between the entries and the line that says how many are missing.
+  budget=$((limit - $(write_notes | wc -c) - 1))
+  ((budget <= 0)) || "$4" "$file.all" "$budget" >"$file"
+  left=$((total - $(entries "$file")))
+}
+shorten lines "pull request" keep_within
+shorten new "new contributor" keep_last_within
+shorten recent "pull request" keep_within
+write_notes >"$work/notes"
+(($(wc -c <"$work/notes") <= limit)) || { echo "the notes do not fit in $limit characters" >&2; exit 1; }
 cat "$work/notes"

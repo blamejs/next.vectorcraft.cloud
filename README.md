@@ -106,10 +106,13 @@ signature and checksum verifies, the `publish` job publishes the draft as a regu
 job keeps the current latest release if the candidate's tag sorts below the latest release's tag
 or the candidate's VectorCraft commit is older than the latest release's commit.
 The release notes name the VectorCraft commit and the signing key, then list the VectorCraft pull
-requests merged since the previous VectorCraft release, its new contributors and a link to the full
-comparison, as GitHub's generated release notes for VectorCraft do. Under each pull request whose
-body lists the pull requests it lands (an integration batch), an indented `lands:` line gives the
-title, author and link of each of them. `scripts/rc-notes.sh <vectorcraft-commit> <version>
+requests merged since the previous published candidate of the same version, when there is one and
+its commit is an ancestor of this one. After that come all the pull requests merged since the
+previous VectorCraft release, the new contributors and a link to the full comparison, as in GitHub's
+generated release notes for VectorCraft. Both lists have the newest pull request first. When the
+notes would pass GitHub's limit for a release body, the oldest entries are left out, and a line says
+how many. Under each pull request whose body lists the pull requests it lands (an integration
+batch), an indented `lands:` line gives the title, author and link of each of them. `scripts/rc-notes.sh <vectorcraft-commit> <version>
 [<previous-tag>]` prints that list.
 Flatpak OCI images are built but not pushed to any
 registry. The About window's build commit is the commit on `release`, and
