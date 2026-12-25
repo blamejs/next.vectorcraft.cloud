@@ -238,6 +238,22 @@ test("a candidate without new pull requests says so", { skip }, () => {
   assert.equal(run.notes, `## What's Changed since 0.27.0-rc.1\nNo pull requests were merged since 0.27.0-rc.1.\n\n${full}`);
 });
 
+test("with no pull request in the whole range, the notes still name the previous candidate", { skip }, () => {
+  const run = notes({ version: "0.27.0-rc.2", pulls: [], candidates: [candidate("0.27.0-rc.1", inRange)] });
+  assert.equal(run.status, 0, run.log);
+  const none = (from) => [`## What's Changed since ${from}`, `No pull requests were merged since ${from}.`, ""];
+  assert.equal(run.notes, [...none("0.27.0-rc.1"), ...none("v0.26.0"), "", changelog, ""].join("\n"));
+});
+
+test("an entry that fits beside the shorter line for one missing entry stays", { skip }, () => {
+  const change = (n) => `* Change ${n} ${"long ".repeat(50)}title by @alice in ${pull(n)}`;
+  const pulls = [1, 2].map((n) => row(`2026-12-16T1${n}:00:00Z`, n, inRange, "2026-12-16T20:00:00Z", "alice", `Change ${n} ${"long ".repeat(50)}title`));
+  const cut = ["## What's Changed since v0.26.0", change(2), "", omitted(1, "pull request"), "", "", changelog, ""].join("\n");
+  const run = notes({ limit: Buffer.byteLength(cut), pulls });
+  assert.equal(run.status, 0, run.log);
+  assert.equal(run.notes, cut);
+});
+
 test("without a usable previous candidate the notes hold only the full list", { skip }, () => {
   const cases = [
     { candidates: [candidate("0.27.0-rc.1", inRange, true), candidate("0.27.0-rc.3", inRange), candidate("0.26.0-rc.1", inRange)], warning: null },

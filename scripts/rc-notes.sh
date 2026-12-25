@@ -209,13 +209,14 @@ list_merged "$started" || { echo "could not list the merged pull requests of $up
 # The second pass's copy of a pull request replaces the first's.
 awk -F '\t' 'NR == FNR { in_range[$1] = 1; next } in_range[$3] { row[$2] = $0 } END { for (n in row) print row[n] }' \
   "$work/shas" "$work/prs" | sort -t "$tab" -k1,1 -k2,2n >"$work/listed.titles"
-[[ -s $work/listed.titles ]] || print_only "$changelog"
+[[ -s $work/listed.titles || -n $candidate ]] || print_only "$changelog"
 
 # The bodies of the listed pull requests, read in one query per 50 and added to each as a seventh
 # field, escaped by @tsv.
 : >"$work/bodies"
 cut -f2 "$work/listed.titles" | split -l 50 - "$work/numbers."
 for chunk in "$work"/numbers.*; do
+  [[ -s $chunk ]] || continue
   query='query { repository(owner: "'"$owner"'", name: "'"$name"'") {'
   while read -r number; do
     query+=" p$number: pullRequest(number: $number) { number body }"
@@ -423,7 +424,11 @@ write_notes() {
     printf '\n'
   fi
   printf "## What's Changed since %s\n" "$prev"
-  print_section lines
+  if [[ -s $work/lines || -s $work/lines.omitted ]]; then
+    print_section lines
+  else
+    printf 'No pull requests were merged since %s.\n' "$prev"
+  fi
   printf '\n'
   if [[ -s $work/new || -s $work/new.omitted ]]; then
     printf '## New Contributors\n'
@@ -462,16 +467,29 @@ entries() {
 # shorten <section> <thing> <keeper>: when the notes are over the limit, leaves out the oldest
 # entries of the section, as few as possible.
 shorten() {
-  local file="$work/$1" total budget
+  local file="$work/$1" total left fewer
   [[ -s $file ]] && (($(write_notes | wc -c) > limit)) || return 0
   total=$(entries "$file")
   mv "$file" "$file.all"
+  fit "$total" "$@"
+  fewer=$((left - 1))
+  # The line for one missing entry fewer can be shorter, which can leave room for that entry.
+  if ((fewer > 0)); then
+    fit "$fewer" "$@"
+    ((left > fewer)) || return 0
+  fi
+  fit $((fewer + 1)) "$@"
+}
+# fit <count> <section> <thing> <keeper>: keeps the entries of the section that fit beside the line
+# for <count> missing entries, and sets left to the number that are left out.
+fit() {
+  local file="$work/$2" budget
   : >"$file"
-  omission "$total" "$2" >"$file.omitted"
+  omission "$1" "$3" >"$file.omitted"
   # One character is for the blank line between the entries and the line that says how many are missing.
   budget=$((limit - $(write_notes | wc -c) - 1))
-  ((budget <= 0)) || "$3" "$file.all" "$budget" >"$file"
-  omission $((total - $(entries "$file"))) "$2" >"$file.omitted"
+  ((budget <= 0)) || "$4" "$file.all" "$budget" >"$file"
+  left=$((total - $(entries "$file")))
 }
 shorten lines "pull request" keep_within
 shorten new "new contributor" keep_last_within
