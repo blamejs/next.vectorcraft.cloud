@@ -323,9 +323,9 @@ jobs:
   # newer candidate already is, so that the repository's home page lists it under Releases, once every signature and checksum verifies with the public key in
   # release-signing-key.asc. The title names it a release candidate. When a check fails, the
   # release stays a draft. The notes list the VectorCraft pull requests merged since the previous
-  # VectorCraft release, as GitHub's generated release notes do, or leave that list out with a
-  # warning when it cannot be read. The job checks out only
-  # scripts/rc-notes.sh, which writes that list, and holds no private key.
+  # candidate and since the previous VectorCraft release, or leave those lists out with a
+  # warning when they cannot be read. The job checks out only
+  # scripts/rc-notes.sh, which writes those lists, and holds no private key.
   publish:
     name: Publish the release candidate
     needs: [source, release, checksums]
