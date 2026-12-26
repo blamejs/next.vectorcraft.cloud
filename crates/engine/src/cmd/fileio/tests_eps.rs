@@ -1,0 +1,321 @@
+//! EPS export through the commands: the art's bounds or one file per artboard, flattened
+//! transparency, previews, colours, options and the document the file carries.
+
+use serde_json::{Value, json};
+
+use super::*;
+
+include!("../../tests/support/cmd/fileio/tests_eps.rs");
+
+/// The bounding box of type with a 10 pt stroke ends half the weight past its letters: room for the
+/// longest miter the stroke allows is not in it. Export Selection crops to the same art.
+#[test]
+fn the_bounding_box_of_stroked_type_ends_at_its_strokes() {
+    let mut s = session(400.0, 300.0, 1);
+    let id = s.execute("text.create", &json!({"x": 60, "y": 150, "text": "HOME", "size": 60})).unwrap()["id"].as_u64().unwrap();
+    s.execute("text.setStyle", &json!({"ids": [id], "style": "Bold"})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let rect = |v: &[f64]| craft_geom::Rect::new(v[0], v[1], v[2], v[3]);
+    let boxes = |s: &mut Session| {
+        let r = s.execute("document.exportEps", &json!({"previewFormat": "none"})).unwrap();
+        let eps: Vec<f64> = dsc(&postscript(&b64(&r)), "BoundingBox").unwrap().split(' ').map(|v| v.parse().unwrap()).collect();
+        let r = s.execute("document.exportSelection", &json!({"format": "png"})).unwrap();
+        let b: Vec<f64> = r["bounds"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        [rect(&eps), craft_geom::Rect::new(b[0], b[1], b[0] + b[2], b[1] + b[3])]
+    };
+    let letters = boxes(&mut s);
+    s.execute("text.setStyle", &json!({"ids": [id], "stroke": "#000000", "strokeWidth": 10})).unwrap();
+    // The sides of a bounding box are whole points.
+    let (half, rounding) = (5.0, 1.5);
+    for (what, (letters, stroked)) in ["EPS", "Export Selection"].into_iter().zip(letters.into_iter().zip(boxes(&mut s))) {
+        let (least, most) = (letters.inflate(half - rounding, half - rounding), letters.inflate(half + rounding, half + rounding));
+        assert!(stroked.contains_rect(least) && most.contains_rect(stroked), "{what}: {letters:?} became {stroked:?}");
+    }
+}
+
+/// A gradient whose end stop is half transparent is written as a smooth shading of the colors it
+/// shows over white, with no image, under the default preset and under High Resolution.
+#[test]
+fn a_gradient_with_a_transparent_stop_is_written_as_a_gradient() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for preset in ["medium", "high"] {
+        let mut s = session(400.0, 200.0, 1);
+        gradient_rect(&mut s, 50);
+        let (bytes, code, w) = flat_eps(&mut s, preset);
+        assert!(code.contains("shfill") && !code.contains("/ImageType"), "{preset}: {code}");
+        assert!(!w.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), "{preset}: {w:?}");
+        let (off, at) = printed_difference(&s, &bytes, craft_geom::Rect::new(24.0, 24.0, 316.0, 176.0), |_, _| false);
+        assert!(off <= 3, "{preset}: the file prints colors {off}/255 off at {at:?}");
+    }
+}
+
+/// An opaque gradient under a half-transparent white circle is written as two smooth shadings, one
+/// outside the circle and one of the lighter colors inside it, with no image.
+#[test]
+fn a_gradient_under_a_transparent_object_is_written_as_gradients() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    gradient_rect(&mut s, 100);
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 120, "y": 50, "width": 100, "height": 100})).unwrap();
+    s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+    let (bytes, code, w) = flat_eps(&mut s, "medium");
+    assert!(!code.contains("/ImageType") && code.matches("shfill").count() >= 2, "{code}");
+    assert!(!w.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), "{w:?}");
+    // Pixels the circle's edge crosses are drawn by both regions, each anti-aliased.
+    let edge = |x: f64, y: f64| ((x - 170.0).hypot(y - 100.0) - 50.0).abs() < 2.0;
+    let (off, at) = printed_difference(&s, &bytes, craft_geom::Rect::new(24.0, 24.0, 316.0, 176.0), edge);
+    assert!(off <= 3, "the file prints colors {off}/255 off at {at:?}");
+}
+
+/// Where two gradients meet transparency the color depends on both, so that part is still an
+/// image, and the export says gradients went into images.
+#[test]
+fn overlapping_gradients_with_transparency_are_still_an_image_with_a_warning() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    gradient_rect(&mut s, 100);
+    let top = gradient_rect(&mut s, 100);
+    s.execute("object.move", &json!({"ids": [top], "dx": 60, "dy": 0})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [top], "opacity": 50})).unwrap();
+    let (_, code, w) = flat_eps(&mut s, "high");
+    assert!(code.contains("/ImageType"), "{code}");
+    assert!(w.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), "{w:?}");
+    // A gradient with a drop shadow is drawn as pixels with its shadow: the warning says so too.
+    let mut s = session(400.0, 200.0, 1);
+    let g = gradient_rect(&mut s, 100);
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "ids": [g]})).unwrap();
+    let (_, code, w) = flat_eps(&mut s, "high");
+    assert!(code.contains("/ImageType"), "{code}");
+    assert!(w.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), "{w:?}");
+}
+
+/// A hidden gradient inside a shadowed group adds no gradient rasterization warning.
+#[test]
+fn hidden_gradients_in_a_shadowed_group_give_no_gradient_warning() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    let hidden = gradient_rect(&mut s, 100);
+    let solid = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 300, "height": 160})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [solid], "color": "#ff0000"})).unwrap();
+    let group = s.execute("object.group", &json!({"ids": [hidden, solid]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.hide", &json!({"ids": [hidden]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "ids": [group]})).unwrap();
+    let (_, code, w) = flat_eps(&mut s, "high");
+    assert!(code.contains("/ImageType"), "{code}");
+    assert!(!w.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), "{w:?}");
+}
+
+#[test]
+fn wholly_clipped_gradients_give_no_warning_when_everything_is_rasterized() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    let gradient = gradient_rect(&mut s, 100);
+    s.execute("object.move", &json!({"ids": [gradient], "dx": 100, "dy": 0})).unwrap();
+    let solid = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [solid], "color": "#ff0000"})).unwrap();
+    let clip = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    let group = s.execute("object.clippingMask.make", &json!({"ids": [gradient, solid, clip]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [group], "opacity": 50})).unwrap();
+    let out = s.execute("document.exportEps", &json!({"previewFormat": "none", "flattener": {"balance": 0, "clipComplexRegions": false}})).unwrap();
+    let w = warnings(&out);
+    assert!(postscript(&b64(&out)).contains("/ImageType"));
+    assert!(!w.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), "{w:?}");
+}
+
+/// A picture cropped by a clipping path, in a clip group at 80%, over a square that only the
+/// hidden part of the picture covers: the file prints the square, and its image is as large as
+/// the crop, with the default preset (a rectangle of image) and with High Resolution (an image
+/// clipped to its regions).
+#[test]
+fn flattening_cropped_art_keeps_the_art_under_its_hidden_part() {
+    use super::tests_pdfx::{Art, CROP, cropped, drawn, lost, shown_image_sizes};
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for preset in ["medium", "high"] {
+        let (mut s, _) = cropped("rgb", 400.0, Art::Image { see_through: false });
+        s.execute("transparency.set", &json!({"opacity": 80})).unwrap();
+        let canvas = drawn(&s.doc().unwrap().doc);
+        let opts = json!({"artboards": [0], "flattenerPreset": preset, "previewFormat": "none", "thumbnails": false});
+        let r = s.execute("document.exportEps", &opts).unwrap();
+        // What the file prints, not the document it carries.
+        let back = vectorcraft_eps::import_with(&b64(&r), false).unwrap().document;
+        assert_eq!(lost(&canvas, &drawn(&back)), 0, "{preset}: art went missing");
+        let sizes = shown_image_sizes(&back);
+        assert!(!sizes.is_empty() && sizes.iter().all(|(w, h)| *w <= CROP[2] + 1.0 && *h <= CROP[3] + 1.0), "{preset}: the images show {sizes:?}");
+    }
+}
+
+/// Art that only the fill of its layer paints stays under a half-opaque object of the same layer or
+/// of the layer above, and shows through it.
+#[test]
+fn a_half_opaque_object_over_art_painted_by_its_layer_keeps_that_art() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for layer_above in [false, true] {
+        let mut s = session(400.0, 200.0, 1);
+        unpainted_rect(&mut s, [20.0, 20.0, 60.0, 120.0]);
+        filled_rect(&mut s, [40.0, 40.0, 120.0, 60.0], "#dc1428");
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut above = vectorcraft_doc::Node::layer(doc.alloc_id(), "Above", vectorcraft_doc::LayerColor::Preset(1));
+        let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+        let yellow = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 221, 0));
+        let mut fill = vectorcraft_doc::Appearance::basic(yellow, vectorcraft_color::Paint::None, 0.0);
+        fill.set_contents_at(1);
+        layer.appearance = fill.into();
+        let members = layer.children_mut().unwrap();
+        std::sync::Arc::make_mut(members.last_mut().unwrap()).opacity = 0.5;
+        if layer_above {
+            *above.children_mut().unwrap() = vec![members.pop().unwrap()];
+            doc.layers.push(std::sync::Arc::new(above));
+        }
+        let (bytes, _, w) = flat_eps(&mut s, "medium");
+        assert!(image_notes(&w).0, "layer above {layer_above}: {w:?}");
+        for area in [[22.0, 22.0, 38.0, 138.0], [44.0, 44.0, 76.0, 96.0]] {
+            let (off, at) = printed_difference(&s, &bytes, craft_geom::Rect::new(area[0], area[1], area[2], area[3]), |_, _| false);
+            assert!(off <= 6, "layer above {layer_above}: the file prints colors {off}/255 off at {at:?}");
+        }
+    }
+}
+
+/// The flattener preset of a PostScript job flattens an image with see-through pixels with the art
+/// under it, one with only clear pixels at Level 2 alone. A PDF job keeps both images.
+#[test]
+fn postscript_printing_flattens_a_see_through_image_over_art() {
+    use crate::cmd::printadvanced::{JobFormat, PreparedNotes, prepare_noting};
+    use vectorcraft_eps::Level;
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fading = red_png(120, 60, fade);
+    let clear = red_png(120, 60, |x| if x < 60 { 255 } else { 0 });
+    for (name, png, level, flattened) in [
+        ("fading", &fading, Some(Level::Three), true),
+        ("fading", &fading, Some(Level::Two), true),
+        ("fading", &fading, None, false),
+        ("clear", &clear, Some(Level::Three), false),
+        ("clear", &clear, Some(Level::Two), true),
+        ("clear", &clear, None, false),
+    ] {
+        let mut s = session(400.0, 200.0, 1);
+        let image = image_over_yellow(&mut s, png, [20.0, 20.0, 200.0, 120.0]);
+        let doc = &s.doc().unwrap().doc;
+        let vectorcraft_doc::NodeKind::Image(placed) = &doc.node(vectorcraft_doc::NodeId(image)).unwrap().kind else { panic!("the placed image") };
+        let set = serde_json::from_value(json!({"advanced": {"flattenerPreset": "medium"}})).unwrap();
+        let mut notes = PreparedNotes::default();
+        let format = level.map_or(JobFormat::Pdf(Default::default()), JobFormat::PostScript);
+        let prepared = prepare_noting("file.print", doc, &set, &[], false, format, &mut notes).unwrap().unwrap();
+        let kept = prepared.any_node(|n| matches!(&n.kind, vectorcraft_doc::NodeKind::Image(im) if im.key == placed.key));
+        assert_eq!((kept, notes.images_flattened), (!flattened, flattened), "{name}, {level:?}");
+    }
+}
+
+/// `file.print` to PostScript takes the language level into account and says when an image was
+/// flattened. An image over bare paper is written over white with its own pixels.
+#[test]
+fn a_postscript_job_says_when_a_see_through_image_is_flattened() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fading = red_png(120, 60, fade);
+    let clear = red_png(120, 60, |x| if x < 60 { 255 } else { 0 });
+    let over = [20.0, 20.0, 200.0, 120.0];
+    let beside = [220.0, 20.0, 40.0, 40.0];
+    for (png, under, level, expected) in [
+        (&fading, over, 3, (true, false)),
+        (&fading, over, 2, (true, false)),
+        (&fading, beside, 3, (false, true)),
+        (&clear, over, 3, (false, false)),
+        (&clear, over, 2, (true, false)),
+    ] {
+        let mut s = session(400.0, 200.0, 1);
+        image_over_yellow(&mut s, png, under);
+        let r = s.execute("file.print", &json!({"format": "postscript", "level": level})).unwrap();
+        assert_eq!(image_notes(&warnings(&r)), expected, "level {level}, {under:?}: {r}");
+    }
+}
+
+/// A PostScript job reports a flattened image for a pattern fill whose tile image is see-through
+/// only when the fill is expanded. A scaled fill whose tile also holds a symbol instance is not.
+#[test]
+fn a_postscript_job_reports_pattern_tile_images_only_when_the_fill_is_expanded() {
+    use crate::cmd::printadvanced::{JobFormat, PreparedNotes, prepare_noting};
+    use vectorcraft_doc::{Node, NodeId, NodeKind};
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let tile = vectorcraft_format::base64_encode(&red_png(32, 32, |_| 100));
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="200" viewBox="0 0 400 200"><defs><pattern id="p" patternUnits="userSpaceOnUse" width="32" height="32"><image width="32" height="32" xlink:href="data:image/png;base64,{tile}"/></pattern></defs><rect x="32" y="32" width="128" height="96" fill="url(#p)"/></svg>"##
+    );
+    for (symbol, reported) in [(false, true), (true, false)] {
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"name": "p.svg", "dataBase64": vectorcraft_format::base64_encode(svg.as_bytes())})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut shape = None;
+        doc.walk(|n| {
+            if matches!(n.appearance.fill_paint(), vectorcraft_color::Paint::Pattern { .. }) {
+                shape = Some(n.id);
+            }
+        });
+        let shape = doc.node_mut(shape.expect("the filled shape")).unwrap();
+        let vectorcraft_color::Paint::Pattern { pattern, .. } = shape.appearance.fill_paint() else { panic!("the pattern fill") };
+        shape.appearance.set_fill(vectorcraft_color::Paint::Pattern { pattern, xf: kurbo::Affine::scale(2.0) });
+        if symbol {
+            let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Default::default() });
+            doc.patterns[0].art.push(std::sync::Arc::new(instance));
+        }
+        let set = serde_json::from_value(json!({"advanced": {"flattenerPreset": "medium"}})).unwrap();
+        let mut notes = PreparedNotes::default();
+        prepare_noting("file.print", doc, &set, &[], false, JobFormat::PostScript(vectorcraft_eps::Level::Three), &mut notes).unwrap();
+        assert_eq!(notes.images_flattened, reported, "symbol {symbol}");
+    }
+}
+
+/// Clipped art under a fading image counts only where its clipping path shows it, in a clip group
+/// and in a clipping layer. A bar that meets the clipped art and the image keeps them in one group.
+/// Where a flattened image reaches past the shown part it keeps its fade, whose pixels are written
+/// over white with the warning. With art under all of it, none are.
+#[test]
+fn a_fading_image_beside_the_shown_part_of_clipped_art_is_not_flattened() {
+    use std::sync::Arc;
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rect = |s: &mut Session, x: f64, y: f64, width: f64, height: f64| {
+        let id = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": width, "height": height})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setFill", &json!({"ids": [id], "color": "#ffdd00"})).unwrap();
+        id
+    };
+    // The image goes from 20 to 140 pt past the left edge of the shown part.
+    let shown_parts = [(10.0, false, true), (60.0, true, true), (160.0, true, false)];
+    for (layer, (shown, flattened, over_white)) in [false, true].into_iter().flat_map(|layer| shown_parts.map(|part| (layer, part))) {
+        let mut s = session(400.0, 200.0, 1);
+        let art = rect(&mut s, 20.0, 20.0, 200.0, 120.0);
+        let clip = rect(&mut s, 20.0, 20.0, shown, 120.0);
+        let clipped = s.execute("object.clippingMask.make", &json!({"ids": [art, clip]})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.none", &json!({})).unwrap();
+        let bar = rect(&mut s, 25.0, 20.0, 30.0, 19.0);
+        s.execute("select.none", &json!({})).unwrap();
+        let image = place_red(&mut s, &red_png(120, 60, fade), [40.0, 40.0, 120.0, 60.0]);
+        if layer {
+            let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let mut above = vectorcraft_doc::Node::layer(doc.alloc_id(), "Above", vectorcraft_doc::LayerColor::Preset(1));
+            let below = Arc::make_mut(&mut doc.layers[0]);
+            let members = below.children_mut().unwrap();
+            *above.children_mut().unwrap() = members.split_off(1);
+            let mut group = members.pop().unwrap();
+            *members = std::mem::take(Arc::make_mut(&mut group).children_mut().unwrap());
+            below.set_clips(true);
+            doc.layers.push(Arc::new(above));
+        } else {
+            s.execute("object.group", &json!({"ids": [clipped, bar, image]})).unwrap();
+        }
+        let (_, code, w) = flat_eps(&mut s, "medium");
+        assert_eq!(image_notes(&w), (flattened, over_white), "clipping layer {layer}, {shown} pt shown: {w:?}");
+        assert_eq!(code.contains("/Width 120 "), !flattened, "clipping layer {layer}, {shown} pt shown: {code}");
+    }
+}
+
+/// A canceled export stops looking for see-through images.
+#[test]
+fn a_canceled_export_stops_at_the_images() {
+    let mut s = session(400.0, 200.0, 1);
+    place_red(&mut s, &red_png(120, 60, fade), [40.0, 40.0, 120.0, 60.0]);
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    token.cancel();
+    let doc = &s.doc().unwrap().doc;
+    let found = vectorcraft_doc::cancel::scope(&token, None, || crate::cmd::flatten::OverWhite::of(doc, true));
+    assert!(matches!(found, Err(crate::EngineError::Cancelled)));
+}

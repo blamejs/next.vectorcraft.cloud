@@ -1,0 +1,1226 @@
+//! The document walk both writers share: each visible object over the region becomes drawing
+//! operations ([`Op`]) in paint order, in document space. What a format can't hold is decided
+//! here once: with clipping (EMF), gradients other than contour become images clipped to what
+//! they paint and patterns become tiles clipped to the shape. Without clipping (WMF), clipped
+//! art is written whole and gradients and patterns as one colour. Contour gradients are written
+//! as one colour in both formats.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape};
+use kurbo::PathEl;
+use vectorcraft_color::freeform::{painted_box, spread_scale};
+use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
+use vectorcraft_doc::coverage::gradient_has_positive_opacity;
+use vectorcraft_doc::{
+    AppearanceItem, Dash, Document, ImageBlob, ImageObject, Knockout, LineCap, LineJoin, Node, NodeKind, StrokeLayer, SymbolBoxes,
+};
+use vectorcraft_effects::stroke;
+
+use craft_metafile::write::Image;
+
+/// How deep symbols, brush art and pattern tiles may nest in one another (deeper art is left out).
+const MAX_NEST: u32 = 8;
+/// Most pattern tiles written in all. One fill tiles at most 250,000 (`PatternDef::offsets_covering`),
+/// but a tile whose art is filled with a pattern again multiplies that at every level of nesting.
+const MAX_TILES: usize = 250_000;
+/// Most pixels along a side of a gradient's image (its colours are smooth).
+const MAX_GRADIENT_PX: f64 = 512.0;
+/// Most pixels of gradient images written in all (about 256 MB of RGBA). One gradient's image is
+/// at most [`MAX_GRADIENT_PX`] a side, but the images of every gradient are held until the walk ends.
+const MAX_GRADIENT_PIXELS: usize = 64_000_000;
+/// Opacity at or above this is written as opaque.
+const OPAQUE: f32 = 0.998;
+
+const TRANSPARENCY: &str = "transparency is left out of paths: transparent fills and strokes are written opaque";
+const BLENDING: &str = "blending modes are left out";
+const MASKS: &str = "opacity masks are left out";
+const RASTER_FX: &str = "raster effects (shadows, glows, blurs, feathering) are left out";
+const CLIPPING: &str = "clipping masks are not applied: the art they clip is written whole";
+const DISTORTED_IMAGES: &str = "images changed by Perspective Distort or Free Distort are written as the nearest parallelogram";
+const FLAT_GRADIENTS: &str = "gradients are written as one colour, the average of their stops";
+const FLAT_CONTOUR_GRADIENTS: &str = "contour gradients in metafile output are converted to one colour, the average of their stops";
+const FLAT_PATTERNS: &str = "pattern fills are written as one colour";
+const TOO_MANY_TILES: &str = "pattern fills past 250,000 tiles in all are written as one colour";
+const DENSE_PATTERNS: &str = "pattern fills with more tiles than a fill places are written as one color";
+const TOO_MANY_GRADIENT_PIXELS: &str = "gradients past 64,000,000 pixels in all are written as one color";
+const TEXT_OUTLINES: &str = "type is written as outlines: it can't be searched, selected or read aloud as text";
+const PATTERN_TILES: &str = "pattern fills are written as their tiles, one shape each";
+const PATTERN_SHAPES: &str = "pattern fills are written as their tiles, one shape for each part of the tile";
+const OVERLAPPING_IMAGES: &str = "the opacity of overlapping images or gradients in one object is applied to each of them";
+const KNOCKOUT: &str = "knockout groups, and distorted images with clear pixels, are written without their knockout";
+const NESTED: &str = "symbols nested more than 8 deep are left out, and brush strokes that deep are written plain";
+/// Most images compared with one another for [`OVERLAPPING_IMAGES`]; more count as overlapping.
+pub(crate) const MAX_COMPARED_IMAGES: usize = 1_000;
+/// A stroke whose outline could not be filled was drawn with the original pen settings.
+const STROKE_PEN: &str = "a stroke whose outline could not be filled was written with a plain pen";
+/// How far (points) art may lie past a convex clip, or a pattern's art past its tile, and still
+/// count as inside (what the device units round away).
+const INSIDE_TOL: f64 = 1e-6;
+/// The warning for an image left out because it can't be decoded: the note raster exports give
+/// (`vectorcraft-engine`'s `rasterfx::undecoded_warning`).
+const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
+/// The warnings about how images are written, which don't apply where images are left out.
+pub(crate) const IMAGE_NOTES: [&str; 1] = [DISTORTED_IMAGES];
+
+/// Whether a picture written with `warning` shows the art as it looks: type written as outlines and
+/// patterns written as their tiles are drawn the same. Any other warning counts as a difference that
+/// can be seen, an image that can't be decoded included: the renderer reads larger ones.
+pub(crate) fn keeps_look(warning: &str) -> bool {
+    [TEXT_OUTLINES, PATTERN_TILES, PATTERN_SHAPES].contains(&warning)
+}
+
+/// A stroke as a pen draws it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Pen {
+    pub rgb: [u8; 3],
+    /// The solid paint `rgb` comes from (`None`: a gradient's or pattern's one colour).
+    pub paint: Option<Paint>,
+    /// Points.
+    pub width: f64,
+    pub cap: LineCap,
+    pub join: LineJoin,
+    pub miter: f64,
+    /// A dash pattern that draws dashes (points).
+    pub dash: Option<Dash>,
+}
+
+/// One object of a pattern's tile and the placement that maps it from the tile's own space into the
+/// space of what the pattern fills.
+type Tile<'t> = (Affine, &'t Node);
+
+/// One drawing operation, in document space.
+#[derive(Clone, Debug)]
+pub(crate) enum Op {
+    Fill {
+        path: BezPath,
+        rule: FillRule,
+        rgb: [u8; 3],
+        /// The solid paint `rgb` comes from (`None`: a gradient's or pattern's one colour).
+        paint: Option<Paint>,
+    },
+    Stroke {
+        path: BezPath,
+        pen: Pen,
+    },
+    /// An open path that Document Setup leaves unfilled and nothing else paints: its outline, for
+    /// the formats that hold an unpainted path.
+    Unpainted {
+        path: BezPath,
+    },
+    /// An image: its pixel space (0..w, 0..h) maps into the document by `xf`; its alpha times
+    /// `opacity`.
+    Image {
+        image: Arc<Image>,
+        xf: Affine,
+        opacity: f32,
+    },
+    /// What follows, up to the matching [`Op::Unclip`], is clipped to `path` (inside the clips
+    /// around it). Only formats with clipping get these.
+    Clip {
+        path: BezPath,
+        rule: FillRule,
+    },
+    Unclip,
+}
+
+impl Op {
+    /// Place this operation, drawn in the space of a pattern's tile, by the tile's placement `m`.
+    fn place(&mut self, m: Affine) {
+        match self {
+            Op::Fill { path, .. } | Op::Clip { path, .. } | Op::Unpainted { path } => path.apply_affine(m),
+            Op::Stroke { path, pen } => {
+                path.apply_affine(m);
+                let k = m.determinant().abs().sqrt();
+                pen.width *= k;
+                if let Some(dash) = &mut pen.dash {
+                    dash.scale(k);
+                }
+            }
+            Op::Image { xf, .. } => *xf = m * *xf,
+            Op::Unclip => {}
+        }
+    }
+}
+
+fn overlaps(a: Rect, b: Rect) -> bool {
+    a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
+}
+
+/// Whether two images of `ops` may cover the same place, by their boxes (clips not considered).
+/// More than [`MAX_COMPARED_IMAGES`] count as overlapping.
+pub(crate) fn images_overlap(ops: &[Op]) -> bool {
+    let mut boxes: Vec<Rect> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Image { image, xf, .. } => Some(xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(image.width), f64::from(image.height)))),
+            _ => None,
+        })
+        .take(MAX_COMPARED_IMAGES + 1)
+        .collect();
+    if boxes.len() > MAX_COMPARED_IMAGES {
+        return true;
+    }
+    boxes.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    boxes.iter().enumerate().any(|(i, a)| {
+        let mut beside = boxes.iter().skip(i + 1).take_while(|b| b.x0 + INSIDE_TOL < a.x1);
+        beside.any(|b| a.y0 + INSIDE_TOL < b.y1 && b.y0 + INSIDE_TOL < a.y1)
+    })
+}
+
+/// Whether an image of `ops` has a pixel that is not opaque.
+fn images_have_clear_pixels(ops: &[Op]) -> bool {
+    ops.iter().any(|op| matches!(op, Op::Image { image, .. } if image.rgba.iter().skip(3).step_by(4).any(|a| *a < u8::MAX)))
+}
+
+fn rgb_of(c: &vectorcraft_color::Color) -> [u8; 3] {
+    let [r, g, b, _] = c.to_rgba8(1.0);
+    [r, g, b]
+}
+
+/// `p` when it is a solid paint.
+fn solid(p: &Paint) -> Option<Paint> {
+    matches!(p, Paint::Solid { .. }).then(|| p.clone())
+}
+
+/// Whether every color of gradient `g` is at 0% opacity, so that it paints nothing.
+fn is_clear_gradient(g: &GradientPaint) -> bool {
+    !g.gradient.stops.is_empty() && !gradient_has_positive_opacity(g)
+}
+
+fn q(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+pub(crate) struct Scene<'a> {
+    doc: &'a Document,
+    /// The art boxes of `doc`'s symbols, which the walk measures symbol instances by when it
+    /// leaves out objects outside the region ([`SymbolBoxes::quick`]).
+    symbols: SymbolBoxes<'a>,
+    /// The region objects off it are left out by, in the space being drawn in: the document's, or
+    /// a pattern tile's own ([`Self::tile`]).
+    region: Rect,
+    /// Maps the space being drawn in into the document: the placements of the pattern tiles around
+    /// the current object.
+    placed: Affine,
+    /// The format clips (EMF).
+    clips: bool,
+    /// The writer outlines plain strokes at a minimum device width (PICT).
+    outline_pen: bool,
+    ops: Vec<Op>,
+    warnings: Vec<String>,
+    /// Decoded images by key and the color they are written in ([`ImageColor::key`]), if a fill
+    /// gives them one (`None`: can't be decoded, left out).
+    images: HashMap<(String, Option<String>), Option<Arc<Image>>>,
+    brushes: vectorcraft_brush::BrushLookup,
+    /// The opacity of the containers around the current object.
+    opacity: f32,
+    /// Symbols, brush art and pattern tiles being written inside one another.
+    nest: u32,
+    /// Pattern tiles being written inside one another.
+    pattern_depth: u32,
+    /// Pattern tiles left to write ([`MAX_TILES`]).
+    tiles_left: usize,
+    /// Pixels of gradient images left to write ([`MAX_GRADIENT_PIXELS`]).
+    gradient_px_left: usize,
+    /// Pattern tiles being written that may be merged: their parts aren't left out off the page,
+    /// so each tile draws the same parts (the fill's clip still trims them).
+    whole_tiles: bool,
+    /// While the pieces of a distorted image are written: the box of the clips around the current
+    /// object (`Some(None)` before the first), to which each piece's image is cropped. It is in the
+    /// document's space, also inside a tile.
+    crop: Option<Option<Rect>>,
+    /// How many fills, strokes and images were written: art that adds none draws nothing.
+    painted: usize,
+    /// How many objects that draw something were left out off the region, counted inside an object
+    /// with a raster effect.
+    cropped: usize,
+    /// Whether the current object is inside one with a raster effect, or has one.
+    raster: bool,
+    /// Objects left to look at for `cropped` and the raster effects warning.
+    look_left: usize,
+}
+
+impl<'a> Scene<'a> {
+    pub fn new(doc: &'a Document, region: Rect, clips: bool) -> Self {
+        Self {
+            doc,
+            symbols: doc.symbol_boxes().quick(),
+            region,
+            placed: Affine::IDENTITY,
+            clips,
+            outline_pen: false,
+            ops: vec![],
+            warnings: vec![],
+            images: HashMap::new(),
+            brushes: Default::default(),
+            opacity: 1.0,
+            nest: 0,
+            pattern_depth: 0,
+            tiles_left: MAX_TILES,
+            gradient_px_left: MAX_GRADIENT_PIXELS,
+            whole_tiles: false,
+            crop: None,
+            painted: 0,
+            cropped: 0,
+            raster: false,
+            look_left: vectorcraft_effects::MAX_LOOKED_AT,
+        }
+    }
+
+    /// The scene with plain strokes left to the writer's pen, for a writer that outlines them
+    /// itself (PICT).
+    pub fn with_outlined_pen(mut self, outline_pen: bool) -> Self {
+        self.outline_pen = outline_pen;
+        self
+    }
+
+    /// The scene with `px` pixels of gradient images to write in place of [`MAX_GRADIENT_PIXELS`].
+    #[cfg(test)]
+    pub fn with_gradient_pixels(mut self, px: usize) -> Self {
+        self.gradient_px_left = px;
+        self
+    }
+
+    /// The scene with `tiles` pattern tiles to write in place of [`MAX_TILES`].
+    #[cfg(test)]
+    pub fn with_tiles(mut self, tiles: usize) -> Self {
+        self.tiles_left = tiles;
+        self
+    }
+
+    /// The operations (clipped to the region when the format clips) and the warnings.
+    pub fn run(mut self) -> (Vec<Op>, Vec<String>) {
+        let doc = self.doc;
+        if self.clips {
+            self.ops.push(Op::Clip { path: self.region.to_path(0.1), rule: FillRule::NonZero });
+        }
+        for l in &doc.layers {
+            self.node(l, false);
+        }
+        if self.clips {
+            self.ops.push(Op::Unclip);
+        }
+        (self.ops, self.warnings)
+    }
+
+    /// The operations of each top-level layer of the document, in its paint order, and the
+    /// warnings. Unlike [`Scene::run`], nothing is clipped to the region.
+    pub fn run_by_layer(mut self) -> (Vec<Vec<Op>>, Vec<String>) {
+        let doc = self.doc;
+        let mut layers = Vec::with_capacity(doc.layers.len());
+        for l in &doc.layers {
+            self.node(l, false);
+            layers.push(std::mem::take(&mut self.ops));
+        }
+        (layers, self.warnings)
+    }
+
+    fn warned(&self, w: &str) -> bool {
+        self.warnings.iter().any(|x| x == w)
+    }
+
+    fn warn(&mut self, w: &str) {
+        if !self.warned(w) {
+            self.warnings.push(w.to_string());
+        }
+    }
+
+    /// Write a fill, a stroke or an image.
+    fn paint(&mut self, op: Op) {
+        self.painted += 1;
+        self.ops.push(op);
+    }
+
+    fn node(&mut self, n: &Node, force: bool) {
+        // Ruler guides draw on screen only: no record and no loss warning.
+        if n.is_ruler_guide() || n.is_template() {
+            return;
+        }
+        if !force && !n.visible {
+            return;
+        }
+        if !n.is_layer() && !self.whole_tiles {
+            // Off the region, an object is still written when its type can paint past its box onto the
+            // region.
+            let off = |b: Rect, reach: f64| !overlaps(b.inflate(reach, reach), self.region);
+            match n.visual_bounds_with(&self.symbols) {
+                Some(b) if off(b, 0.0) && off(b, vectorcraft_effects::type_reach_within(&self.symbols, n)) => {
+                    if self.raster && !self.warned(RASTER_FX) && !self.is_clear(n.opacity) {
+                        let (doc, mut left) = (self.doc, self.look_left);
+                        let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brushes.art_along(doc, path, st, left);
+                        let draws = vectorcraft_effects::art_draws(doc, n, false, &mut left, &mut art);
+                        self.look_left = left;
+                        self.cropped += usize::from(draws);
+                    }
+                    return;
+                }
+                None if !n.is_container() => return,
+                _ => {}
+            }
+        }
+        if self.is_clear(n.opacity) {
+            return;
+        }
+        stroke::note_baked_lobe_fallback(n);
+        let (first, painted, cropped) = (self.ops.len(), self.painted, self.cropped);
+        let opacity = self.opacity;
+        self.opacity *= n.opacity.clamp(0.0, 1.0);
+        let raster = self.raster;
+        self.raster = raster || vectorcraft_effects::has_raster_effects(n);
+        match &n.kind {
+            NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => self.children(children, *clip),
+            NodeKind::Path { path, rule, guide, .. } => {
+                if !*guide {
+                    self.shape(n, &path.to_bezpath(), *rule);
+                }
+            }
+            NodeKind::Compound { children, rule } => {
+                let mut bp = BezPath::new();
+                for child in children {
+                    if let Some(path) = child.path_data() {
+                        stroke::note_baked_lobe_fallback(child);
+                        bp.extend(path.to_bezpath());
+                    }
+                }
+                self.shape(n, &bp, *rule);
+            }
+            NodeKind::Text(_) => {
+                if let Some(o) = vectorcraft_effects::outline_text_with_graphics(self.doc, n) {
+                    self.node(&o, true);
+                    if self.painted > painted {
+                        self.warn(TEXT_OUTLINES);
+                    }
+                }
+            }
+            NodeKind::Image(im) => match vectorcraft_doc::image_quad::nearest_affine(n) {
+                // A format that clips writes a distorted image as the pieces of its mesh; one that
+                // doesn't, at the affine placement nearest its corners.
+                // Each piece stores only the pixels inside its clips.
+                Some(_) if self.clips => {
+                    let g = vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.placed);
+                    let outer = self.crop.replace(None);
+                    for c in g.children().into_iter().flatten() {
+                        self.node(c, false);
+                    }
+                    self.crop = outer;
+                }
+                Some(xf) => {
+                    self.warn(DISTORTED_IMAGES);
+                    self.image(n, &ImageObject { xf, ..self.doc.shown_image(n, im).into_owned() });
+                }
+                None => self.image(n, &self.doc.shown_image(n, im)),
+            },
+            NodeKind::SymbolInstance { symbol, .. } if self.nest >= MAX_NEST => {
+                if self.symbols.symbol(symbol).is_some() {
+                    self.warn(NESTED);
+                }
+            }
+            NodeKind::SymbolInstance { symbol, xf } => {
+                if let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol)
+                    && let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n)
+                    && let Some(art) =
+                        if self.clips { self.doc.place_symbol_art(symbol, &art, *xf) } else { self.doc.place_symbol_art_unclipped(symbol, &art, *xf) }
+                {
+                    self.nest += 1;
+                    self.node(&art, true);
+                    self.nest -= 1;
+                }
+            }
+            // Live blends, envelopes, meshes and repeats are written as their evaluated art.
+            NodeKind::Blend { .. }
+            | NodeKind::Envelope { .. }
+            | NodeKind::Mesh(_)
+            | NodeKind::Repeat(_)
+            | NodeKind::PlacedDocument(_)
+            | NodeKind::Intertwine { .. } => {
+                let written = vectorcraft_effects::WrittenArt { masks: false, ..Default::default() };
+                let undistorted = vectorcraft_effects::holds_distorted_repeater(self.doc, n, written);
+                let g = vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.placed);
+                for c in g.children().into_iter().flatten() {
+                    self.node(c, false);
+                }
+                if undistorted && self.painted > painted {
+                    self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
+                }
+            }
+            // Ruler guides draw on screen only.
+            NodeKind::RulerGuide { .. } => {}
+        }
+        self.opacity = opacity;
+        self.raster = raster;
+        self.note_losses(n, self.painted > painted, self.cropped > cropped);
+        self.note_group_losses(n, first, self.painted - painted);
+    }
+
+    /// Warn when the writer draws the parts of `n`, `painted` of them from operation `first` on,
+    /// one over another where the renderer first makes one picture of them: a see-through object
+    /// whose images show through one another, and a knockout group.
+    fn note_group_losses(&mut self, n: &Node, first: usize, painted: usize) {
+        // An element at 0% opacity is left out, but it still cuts its shape out of the art below it.
+        let cut = painted > 0
+            && n.knockout == Knockout::On
+            && n.children().is_some_and(|c| Node::knockout_elements(c).iter().any(|c| self.is_clear(c.opacity) && !c.knockout_shape));
+        if painted < 2 && !cut {
+            return;
+        }
+        self.note_overlapping_images(n.opacity, first);
+        // The overlapping pieces of a distorted image are a knockout group too.
+        if n.knockout == Knockout::On
+            && !self.warned(KNOCKOUT)
+            && (vectorcraft_doc::blend::knockout_shows(n) || self.ops.get(first..).is_some_and(images_have_clear_pixels))
+        {
+            self.warn(KNOCKOUT);
+        }
+    }
+
+    /// Warn when images written from operation `first` on, as one object, fill or stroke at
+    /// `opacity`, show through one another. Paths are written opaque, with their own warning, and a
+    /// format without clips writes images opaque too.
+    fn note_overlapping_images(&mut self, opacity: f32, first: usize) {
+        if self.clips && opacity < OPAQUE && !self.warned(OVERLAPPING_IMAGES) && self.ops.get(first..).is_some_and(images_overlap) {
+            self.warn(OVERLAPPING_IMAGES);
+        }
+    }
+
+    /// A container's children. A clipping container's first child clips the rest (its fill paints
+    /// below them, its stroke over them); without clipping they are written whole.
+    fn children(&mut self, children: &[Arc<Node>], clip: bool) {
+        let Some((first, rest)) = children.split_first().filter(|_| clip) else {
+            children.iter().for_each(|c| self.node(c, false));
+            return;
+        };
+        let painted = self.painted;
+        let paint = first.clip_paint();
+        if let Some(background) = &paint.background {
+            self.node(background, false);
+        }
+        let outline = if self.clips {
+            // Nothing to clip by hides the clipped art (as on the canvas).
+            let Some((path, rule)) = vectorcraft_effects::clip_outline_for_output(first) else { return };
+            Some((path, rule))
+        } else {
+            None
+        };
+        let clipped = outline.is_some();
+        let outer_crop = self.crop;
+        if let Some((path, rule)) = outline {
+            if let Some(c) = self.crop {
+                let b = (self.placed * &path).bounding_box();
+                self.crop = Some(Some(c.map_or(b, |c| c.intersect(b))));
+            }
+            self.ops.push(Op::Clip { path, rule });
+        }
+        if let Some(f) = &paint.fill {
+            self.node(f, false);
+        }
+        rest.iter().for_each(|c| self.node(c, false));
+        self.crop = outer_crop;
+        if clipped {
+            self.ops.push(Op::Unclip);
+        }
+        if let Some(s) = &paint.stroke {
+            self.node(s, false);
+        }
+        if !clipped && self.painted > painted {
+            self.warn(CLIPPING);
+        }
+    }
+
+    /// Warn about what a metafile can't hold in `n`'s look, `painted` being whether its art was
+    /// written as anything: a look changes nothing in the picture without it, except a shadow or a
+    /// glow that reaches the region from art `cropped` off it.
+    fn note_losses(&mut self, n: &Node, painted: bool, cropped: bool) {
+        if painted && n.blend != BlendMode::Normal {
+            self.warn(BLENDING);
+        }
+        if painted && n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
+            self.warn(MASKS);
+        }
+        // Asked until the first warning: it can take the art of brushes.
+        if !self.warned(RASTER_FX) {
+            let (doc, mut left) = (self.doc, self.look_left);
+            let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brushes.art_along(doc, path, st, left);
+            let draw = vectorcraft_effects::raster_effects_draw(doc, n, painted || cropped, &mut left, &mut art);
+            self.look_left = left;
+            if draw {
+                self.warn(RASTER_FX);
+            }
+        }
+    }
+
+    /// Whether art at `opacity` (times the containers') draws nothing. It is left out, without a
+    /// warning: no format holds a path's opacity, so the path would be written opaque.
+    fn is_clear(&self, opacity: f32) -> bool {
+        self.opacity * opacity <= 0.0
+    }
+
+    /// Warn when a path paints at `opacity` (times the containers').
+    fn check_opacity(&mut self, opacity: f32) {
+        if self.opacity * opacity < OPAQUE {
+            self.warn(TRANSPARENCY);
+        }
+    }
+
+    /// A path's fills and strokes, in paint order. One without a paint draws nothing, not even its
+    /// brush art, and gives no warning.
+    fn shape(&mut self, n: &Node, bp: &BezPath, rule: FillRule) {
+        if bp.elements().is_empty() {
+            return;
+        }
+        if n.appearance.keeps_outline() {
+            self.ops.push(Op::Unpainted { path: bp.clone() });
+        }
+        let bounds = bp.bounding_box();
+        for item in &n.appearance.items {
+            let painted = self.painted;
+            let blend = match item {
+                i if i.paint().is_none() || self.is_clear(i.opacity()) => continue,
+                AppearanceItem::Fill(f) if f.visible => {
+                    self.fill(bp, rule, &f.paint, f.opacity, bounds);
+                    f.blend
+                }
+                AppearanceItem::Stroke(st) if st.visible && st.width > 0.0 && st.width.is_finite() => {
+                    self.stroke(bp, rule, st, bounds);
+                    st.blend
+                }
+                _ => continue,
+            };
+            if blend != BlendMode::Normal && self.painted > painted {
+                self.warn(BLENDING);
+            }
+        }
+    }
+
+    /// Fill `bp` with `paint` at `opacity`; `bounds` places a gradient that isn't placed.
+    fn fill(&mut self, bp: &BezPath, rule: FillRule, paint: &Paint, opacity: f32, bounds: Rect) {
+        match paint {
+            Paint::None => {}
+            Paint::Gradient(g) if is_clear_gradient(g) => {}
+            Paint::Gradient(g) if self.clips && g.gradient.kind != GradientKind::Contour => {
+                if !self.gradient(bp, rule, g, opacity, bounds) {
+                    self.warn(TOO_MANY_GRADIENT_PIXELS);
+                    self.flat_fill(bp, rule, paint, opacity);
+                }
+            }
+            Paint::Pattern { pattern, xf }
+                if self.clips && self.doc.pattern(pattern).is_some_and(|def| def.nests_too_deep(*xf, self.pattern_depth)) =>
+            {
+                self.stand_in_fill(bp, rule, pattern, opacity, vectorcraft_doc::pattern::NESTED_WARNING);
+            }
+            Paint::Pattern { pattern, xf }
+                if self.clips
+                    && self.nest < MAX_NEST
+                    && self.tiles_left > 0
+                    && let Some(def) = self.doc.pattern(pattern) =>
+            {
+                let area = bp.bounding_box().intersect(self.region);
+                let offsets = def.offsets_placed(*xf, area);
+                let count = offsets.len().saturating_mul(shown_art(def).count());
+                if count > self.tiles_left {
+                    self.tiles_left = 0;
+                    return self.stand_in_fill(bp, rule, pattern, opacity, TOO_MANY_TILES);
+                }
+                // One fill past the limit takes nothing from what the others have left.
+                if offsets.is_empty() && def.exceeds_tile_limit(*xf, area) {
+                    return self.stand_in_fill(bp, rule, pattern, opacity, DENSE_PATTERNS);
+                }
+                self.tiles_left -= count;
+                let mut tiles: Vec<Tile<'_>> = Vec::with_capacity(count);
+                for o in offsets {
+                    let m = *xf * def.instance_xf(o);
+                    tiles.extend(shown_art(def).map(|art| (m, art)));
+                }
+                // Tiles that can't overlap one another (grid and brick tilings whose art stays in
+                // its tile) may be merged: see `merge_tiles`.
+                let per_tile = tiles_apart(def).then(|| shown_art(def).count());
+                let (first, outer, painted) = (self.ops.len(), self.opacity, self.painted);
+                self.opacity *= opacity.clamp(0.0, 1.0);
+                self.ops.push(Op::Clip { path: bp.clone(), rule });
+                self.nest += 1;
+                self.pattern_depth += 1;
+                let merged = if let Some(per_tile) = per_tile {
+                    self.try_merge_tiles(&tiles, per_tile)
+                } else {
+                    let whole = std::mem::replace(&mut self.whole_tiles, false);
+                    tiles.iter().for_each(|t| self.tile(*t));
+                    self.whole_tiles = whole;
+                    false
+                };
+                self.pattern_depth -= 1;
+                self.nest -= 1;
+                if self.painted > painted {
+                    self.warn(if merged { PATTERN_SHAPES } else { PATTERN_TILES });
+                }
+                self.ops.push(Op::Unclip);
+                self.opacity = outer;
+                self.note_overlapping_images(opacity, first);
+            }
+            Paint::Pattern { pattern, .. } => {
+                let used_up = self.clips && self.nest < MAX_NEST && self.tiles_left == 0 && self.doc.pattern(pattern).is_some();
+                self.stand_in_fill(bp, rule, pattern, opacity, if used_up { TOO_MANY_TILES } else { FLAT_PATTERNS });
+            }
+            p => self.flat_fill(bp, rule, p, opacity),
+        }
+    }
+
+    /// The paint that stands in for pattern `name` where its tiles aren't written: gray for a missing
+    /// one and for art without a color to take. `None` for art that paints nothing.
+    fn stand_in(&self, name: &str) -> Option<vectorcraft_doc::StandIn> {
+        let doc = self.doc;
+        let found = doc.pattern(name).and_then(|def| def.stand_in_paint(false, &|st| self.brushes.stroke(doc, st).is_some()));
+        Some(found.unwrap_or_else(|| vectorcraft_doc::StandIn::plain(Paint::solid(Color::gray(0.5))))).filter(|found| !found.paint.is_none())
+    }
+
+    /// Fill `bp` with the paint that stands in for pattern `name` ([`Self::stand_in`]), and give
+    /// `warning`; nothing for art that paints nothing.
+    fn stand_in_fill(&mut self, bp: &BezPath, rule: FillRule, name: &str, opacity: f32, warning: &str) {
+        let Some(found) = self.stand_in(name) else { return };
+        self.warn(warning);
+        if found.blend != BlendMode::Normal {
+            self.warn(BLENDING);
+        }
+        self.flat_fill(bp, rule, &found.paint, opacity * found.opacity);
+    }
+
+    /// Try whole tiles first. If they cannot merge, replay the visible parts with the
+    /// original budgets and diagnostics.
+    fn try_merge_tiles(&mut self, tiles: &[Tile<'_>], per_tile: usize) -> bool {
+        let (first, whole, left, gradient_px, warned, painted) =
+            (self.ops.len(), self.whole_tiles, self.tiles_left, self.gradient_px_left, self.warnings.len(), self.painted);
+        self.whole_tiles = true;
+        let mut chunks = Vec::new();
+        let (_, fallback) = stroke::without_lobe_fallback(|| {
+            stroke::with_lobe_fallback(|| {
+                for (i, tile) in tiles.iter().enumerate() {
+                    if i.is_multiple_of(per_tile) {
+                        chunks.push(self.ops.len());
+                    }
+                    self.tile(*tile);
+                }
+            })
+        });
+        self.whole_tiles = whole;
+        if merge_tiles(&mut self.ops, &chunks) {
+            if fallback {
+                stroke::note_lobe_fallback();
+            }
+            return true;
+        }
+        self.ops.truncate(first);
+        self.tiles_left = left;
+        self.gradient_px_left = gradient_px;
+        self.warnings.truncate(warned);
+        self.painted = painted;
+        tiles.iter().for_each(|t| self.tile(*t));
+        false
+    }
+
+    /// Write one object of a pattern's tile. It is drawn in the space the tile's art is stored in
+    /// and what it wrote is then placed, as the canvas draws it: its strokes, dashes, brush art and
+    /// symbols take the pattern's scale with it.
+    fn tile(&mut self, (m, art): Tile<'_>) {
+        let (region, placed) = (self.region, self.placed);
+        self.region = m.inverse().transform_rect_bbox(region);
+        self.placed = placed * m;
+        let start = self.ops.len();
+        self.node(art, true);
+        self.ops.iter_mut().skip(start).for_each(|op| op.place(m));
+        (self.region, self.placed) = (region, placed);
+    }
+
+    /// Fill `bp` with one colour for `paint` at `opacity`.
+    fn flat_fill(&mut self, bp: &BezPath, rule: FillRule, paint: &Paint, opacity: f32) {
+        let Some(rgb) = self.flat(paint) else { return };
+        self.check_opacity(opacity);
+        self.paint(Op::Fill { path: bp.clone(), rule, rgb, paint: solid(paint) });
+    }
+
+    /// One colour for a paint: a solid colour or the average of a gradient's stops. `None` for no
+    /// paint and for a gradient whose every colour is at 0% opacity.
+    fn flat(&mut self, p: &Paint) -> Option<[u8; 3]> {
+        match p {
+            Paint::None => None,
+            Paint::Solid { color, .. } => Some(rgb_of(color)),
+            Paint::Gradient(g) if is_clear_gradient(g) => None,
+            Paint::Gradient(g) => {
+                self.warn(if g.gradient.kind == GradientKind::Contour { FLAT_CONTOUR_GRADIENTS } else { FLAT_GRADIENTS });
+                let stops = &g.gradient.stops;
+                let n = stops.len().max(1) as f64;
+                let sum = stops.iter().map(|s| rgb_of(&s.color)).fold([0.0; 3], |a, c| [0, 1, 2].map(|i| a[i] + f64::from(c[i])));
+                Some(sum.map(|v| (v / n).round().clamp(0.0, 255.0) as u8))
+            }
+            // The callers write the paint that stands in for it ([`Self::stand_in`]).
+            Paint::Pattern { .. } => None,
+        }
+    }
+
+    /// A gradient fill: an image of its colours over the shape's box, clipped to the shape,
+    /// sampled at the document's raster effects resolution, with two spot inks side by side printed
+    /// over each other ([`vectorcraft_doc::inks::shown_gradient_paint`]). `false` (nothing written) once the
+    /// gradients' images would pass [`MAX_GRADIENT_PIXELS`] in all; from then on every gradient is.
+    fn gradient(&mut self, bp: &BezPath, rule: FillRule, g: &GradientPaint, opacity: f32, bounds: Rect) -> bool {
+        let area = bp.bounding_box().intersect(self.region);
+        // As fine across and down as the size a tile's placement draws the image at asks for.
+        let [a, b, c, d, ..] = self.placed.as_coeffs();
+        let (width, height) = (area.width() * a.hypot(b), area.height() * c.hypot(d));
+        if !(width.max(height) > 1e-9 && area.is_finite() && width.is_finite() && height.is_finite()) {
+            return true;
+        }
+        // The gradient of a tiny tile is sampled enlarged: one this short counts as having no length.
+        let side = area.width().max(area.height());
+        let up = if side < 1e-6 { side.recip() } else { 1.0 };
+        let enlarged = |p: Point| (p.to_vec2() * up).to_point();
+        let large = |r: Rect| Rect::from_points(enlarged(r.origin()), enlarged(Point::new(r.x1, r.y1)));
+        let painted = painted_box(large(bounds));
+        if painted.is_none() && g.gradient.kind == GradientKind::Freeform {
+            return true;
+        }
+        let k = (self.doc.raster_effects_ppi / 72.0).min(MAX_GRADIENT_PX / width.max(height));
+        let along = |len: f64| (len * k).ceil().clamp(1.0, MAX_GRADIENT_PX) as u16;
+        let (cols, rows) = (along(width), along(height));
+        let px = usize::from(cols) * usize::from(rows);
+        if px > self.gradient_px_left {
+            self.gradient_px_left = 0;
+            return false;
+        }
+        self.gradient_px_left -= px;
+        let pixels: Vec<u8> = if let Some(b) = painted.filter(|_| g.gradient.kind == GradientKind::Freeform) {
+            let mut placed = g.freeform_on(b);
+            if up != 1.0 && g.has_freeform_points() {
+                placed.to_mut().transform(Affine::scale(up));
+            }
+            let field = placed.model_field(spread_scale(b));
+            field.display_grid(large(area), cols, rows).flat_map(|(c, a)| [q(c[0]), q(c[1]), q(c[2]), q(a)]).collect()
+        } else {
+            let geom = g.resolve(bounds);
+            let geom = vectorcraft_color::GradientGeom {
+                start: enlarged(geom.start),
+                end: enlarged(geom.end),
+                focal: geom.focal.map(enlarged),
+                aspect: geom.aspect,
+            };
+            let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
+            let (sample, spread) = (shown.gradient.sampler(), g.gradient.spreader());
+            let (cw, ch) = (area.width() / f64::from(cols), area.height() / f64::from(rows));
+            (0..usize::from(rows) * usize::from(cols))
+                .flat_map(|i| {
+                    let (x, y) = (i % usize::from(cols), i / usize::from(cols));
+                    let p = Point::new(area.x0 + (x as f64 + 0.5) * cw, area.y0 + (y as f64 + 0.5) * ch);
+                    let t = spread(geom.param_at(g.gradient.kind, enlarged(p)));
+                    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+                    let (c, a) = sample(t as f32);
+                    c.to_rgba8(a)
+                })
+                .collect()
+        };
+        let image = Image { width: u32::from(cols), height: u32::from(rows), rgba: pixels };
+        let xf =
+            Affine::translate(area.origin().to_vec2()) * Affine::scale_non_uniform(area.width() / f64::from(cols), area.height() / f64::from(rows));
+        self.ops.push(Op::Clip { path: bp.clone(), rule });
+        self.paint(Op::Image { image: Arc::new(image), xf, opacity: (self.opacity * opacity).clamp(0.0, 1.0) });
+        self.ops.push(Op::Unclip);
+        true
+    }
+
+    fn stroke(&mut self, bp: &BezPath, rule: FillRule, st: &StrokeLayer, bounds: Rect) {
+        if st.brush.is_some()
+            && self.nest < MAX_NEST
+            && let Some(art) = self.brush_art(bp, st)
+        {
+            let (first, opacity) = (self.ops.len(), self.opacity);
+            self.opacity *= st.opacity.clamp(0.0, 1.0);
+            self.nest += 1;
+            art.iter().for_each(|piece| self.node(piece, true));
+            self.nest -= 1;
+            self.opacity = opacity;
+            self.note_overlapping_images(st.opacity, first);
+            return;
+        }
+        if self.nest >= MAX_NEST && self.brushes.stroke(self.doc, st).is_some() {
+            self.warn(NESTED);
+        }
+        // A pen paints one colour along the path itself: anything else is the stroke's outline,
+        // filled. So is one in a tile that is stretched or slanted, which no round pen draws.
+        let flat_paint = matches!(st.paint, Paint::Solid { .. }) || !self.clips;
+        let round = stroke::placed_width_scale(self.placed).is_some();
+        let plain = round && if self.outline_pen { stroke::is_plain(st) } else { stroke::is_plain_along_placed(bp, st, self.placed) };
+        if !plain || !flat_paint {
+            let region = stroke::outline_region_placed(&PathData::from_bezpath(bp), rule, st, self.placed).to_bezpath();
+            if !region.elements().is_empty() || !stroke::is_plain(st) || !flat_paint {
+                self.fill(&region, FillRule::NonZero, &st.paint, st.opacity, st.paint_bounds(bounds));
+                return;
+            }
+            self.warn(STROKE_PEN);
+        }
+        let found = match &st.paint {
+            Paint::Pattern { pattern, .. } => {
+                let Some(found) = self.stand_in(pattern) else { return };
+                self.warn(FLAT_PATTERNS);
+                if found.blend != BlendMode::Normal {
+                    self.warn(BLENDING);
+                }
+                Some(found)
+            }
+            _ => None,
+        };
+        let (paint, opacity) = found.as_ref().map_or((&st.paint, 1.0), |found| (&found.paint, found.opacity));
+        let Some(rgb) = self.flat(paint) else { return };
+        self.check_opacity(st.opacity * opacity);
+        let pen = Pen {
+            rgb,
+            paint: solid(paint),
+            width: st.width,
+            cap: st.cap,
+            join: st.join,
+            miter: st.miter_limit,
+            dash: st.dash.clone().filter(|d| d.is_drawn()),
+        };
+        self.paint(Op::Stroke { path: bp.clone(), pen });
+    }
+
+    fn brush_art(&mut self, bp: &BezPath, st: &StrokeLayer) -> Option<Vec<Node>> {
+        let doc = self.doc;
+        let b = self.brushes.stroke(doc, st)?;
+        Some(vectorcraft_brush::stroke_pieces(doc, &b, bp, st))
+    }
+
+    /// Image `im` of node `n`, decoded once for each color it is written in ([`ImageColor`]).
+    fn image(&mut self, n: &Node, im: &ImageObject) {
+        let color = ImageColor::of(self.doc, n, im);
+        let Some(img) = self.decoded(im, color) else { return };
+        let (dw, dh) = (f64::from(img.width), f64::from(img.height));
+        let xf = im.xf * Affine::scale_non_uniform(f64::from(im.width.max(1)) / dw, f64::from(im.height.max(1)) / dh);
+        let (img, xf) = match self.crop.flatten() {
+            Some(c) => match cropped(&img, self.placed * xf, c) {
+                Some((part, x0, y0)) => (Arc::new(part), xf * Affine::translate((f64::from(x0), f64::from(y0)))),
+                None => return,
+            },
+            None => (img, xf),
+        };
+        stroke::note_raster_lobe_fallback(|| self.doc.image_blob(im).map(|blob| &blob.bytes));
+        self.paint(Op::Image { image: img, xf, opacity: self.opacity.clamp(0.0, 1.0) });
+    }
+
+    /// Image `im`'s pixels in `color`, or in their own colors without one, in sRGB, converted from
+    /// the profile it embeds, as a metafile carries none (scaled down to what a metafile stores).
+    /// `None` with a warning when it has none or can't be decoded.
+    fn decoded(&mut self, im: &ImageObject, color: Option<ImageColor>) -> Option<Arc<Image>> {
+        let key = (im.key.clone(), color.map(ImageColor::key));
+        if let Some(i) = self.images.get(&key).cloned() {
+            // Warnings can be cut back after an image was decoded (a pattern's tiles written
+            // again), so a cached failure reports itself again.
+            if i.is_none() {
+                self.warn(UNDECODED);
+            }
+            return i;
+        }
+        let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty());
+        let img = blob
+            .and_then(|b| match color {
+                Some(color) => color.pixels(b),
+                None => {
+                    let i = vectorcraft_doc::decode::decode_stored(&b.bytes, &Default::default()).ok()?;
+                    image::RgbaImage::from_raw(i.width(), i.height(), vectorcraft_doc::source_icc::shown_rgba8(&i))
+                }
+            })
+            .map(crate::dib::fitted)
+            .filter(|i| i.width > 0 && i.height > 0)
+            .map(Arc::new);
+        if img.is_none() {
+            self.warn(UNDECODED);
+        }
+        self.images.insert(key, img.clone());
+        img
+    }
+}
+
+/// The color a fill gives an image ([`vectorcraft_doc::NodeExtras::colorize`]).
+#[derive(Clone, Copy, Debug)]
+struct ImageColor {
+    color: Color,
+    /// The image's white pixels are paper white instead of clear ([`Node::colorize_opaque`]), also
+    /// where the canvas draws them clear ([`Node::colorize_clear_on_screen`]), as in every export.
+    opaque: bool,
+}
+
+impl ImageColor {
+    /// The color image node `n` of `doc` is drawn in, `im` being the image it shows; `None` when
+    /// it shows its own colors, as a preview that doesn't take the paint does
+    /// ([`ImageBlob::takes_colorize`]).
+    fn of(doc: &Document, n: &Node, im: &ImageObject) -> Option<Self> {
+        let color = n.extras().colorize.as_deref()?.color()?;
+        doc.image_blob(im).is_none_or(ImageBlob::takes_colorize).then(|| Self { color, opaque: n.colorize_opaque() })
+    }
+
+    /// A key that tells apart the colors that give an image different pixels.
+    fn key(self) -> String {
+        format!("{self:?}")
+    }
+
+    /// The pixels of `blob` in this color, as a raster export draws them: each as opaque as it is
+    /// dark, or with [`Self::opaque`] in the tint its darkness gives, with its own alpha. The
+    /// darkness is that of the pixels in sRGB, converted from the gray or RGB ICC profile the image
+    /// embeds. `None` when the image can't be decoded.
+    fn pixels(self, blob: &ImageBlob) -> Option<image::RgbaImage> {
+        use vectorcraft_doc::source_icc::{Scratch, rgba_in_srgb, rgba16_in_srgb, source_profile};
+        // Not turned upright, as the canvas reads the pixels.
+        let opts = craft_image_codecs::DecodeOptions { keep_orientation: true, ..Default::default() };
+        let img = vectorcraft_doc::decode::decode_stored(&blob.bytes, &opts).ok()?;
+        let (w, h, gray) = (img.width(), img.height(), img.layout().is_gray());
+        // Pixels that can't be converted stay as they are, as on the canvas.
+        let mut rgba = match source_profile(img.icc.as_deref(), !gray) {
+            // 16-bit samples are converted before they lose their low byte, which keeps the steps of
+            // dark tones that a profile spreads apart.
+            Some(profile) if img.sample_type() == craft_image_codecs::SampleType::U16 => {
+                let mut deep = img.to_rgba16();
+                let _converted = rgba16_in_srgb(deep.as_chunks_mut::<4>().0, &profile, gray, &mut Scratch::default());
+                deep.into_iter().map(|v| (v >> 8) as u8).collect()
+            }
+            Some(profile) => {
+                let mut rgba = img.to_rgba8();
+                let _converted = rgba_in_srgb(rgba.as_chunks_mut::<4>().0, &profile, gray, &mut Scratch::default());
+                rgba
+            }
+            None => img.to_rgba8(),
+        };
+        let pixels = rgba.as_chunks_mut::<4>().0;
+        let full = rgb_of(&self.color);
+        // The color is tinted in its own model, then converted, once for each darkness.
+        let tints: Option<[[u8; 3]; 256]> = self.opaque.then(|| std::array::from_fn(|dark| rgb_of(&self.color.tinted(dark as f32 / 255.0))));
+        for p in pixels {
+            let [r, g, b, a] = *p;
+            let luma = 0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b);
+            let dark = (255.0 - luma).clamp(0.0, 255.0);
+            let ([r, g, b], a) = match &tints {
+                Some(tints) => (tints.get(dark.round() as usize).copied().unwrap_or(full), a),
+                None => (full, (dark * f32::from(a) / 255.0).round() as u8),
+            };
+            *p = [r, g, b, a];
+        }
+        image::RgbaImage::from_raw(w, h, rgba)
+    }
+}
+
+/// The pixels of `img`, drawn by `xf`, that `clip` (a box in the document) shows, with one pixel
+/// more on each side: the part and its top left pixel. The whole image when `xf` cannot be
+/// inverted; `None` when `clip` shows none of it.
+fn cropped(img: &Image, xf: Affine, clip: Rect) -> Option<(Image, u32, u32)> {
+    if xf.determinant().abs() < 1e-12 || !xf.determinant().is_finite() {
+        return Some((img.clone(), 0, 0));
+    }
+    let inv = xf.inverse();
+    let corners =
+        [Point::new(clip.x0, clip.y0), Point::new(clip.x1, clip.y0), Point::new(clip.x1, clip.y1), Point::new(clip.x0, clip.y1)].map(|p| inv * p);
+    let (w, h) = (f64::from(img.width), f64::from(img.height));
+    let lo = |f: fn(&Point) -> f64| corners.iter().map(f).fold(f64::INFINITY, f64::min);
+    let hi = |f: fn(&Point) -> f64| corners.iter().map(f).fold(f64::NEG_INFINITY, f64::max);
+    let (x0, y0) = ((lo(|p| p.x).floor() - 1.0).max(0.0), (lo(|p| p.y).floor() - 1.0).max(0.0));
+    let (x1, y1) = ((hi(|p| p.x).ceil() + 1.0).min(w), (hi(|p| p.y).ceil() + 1.0).min(h));
+    if !(x0 < x1 && y0 < y1) {
+        return None;
+    }
+    let (x0, y0, x1, y1) = (x0 as u32, y0 as u32, x1 as u32, y1 as u32);
+    if (x0, y0, x1, y1) == (0, 0, img.width, img.height) {
+        return Some((img.clone(), 0, 0));
+    }
+    let row = img.width as usize * 4;
+    let mut pixels = Vec::with_capacity((x1 - x0) as usize * (y1 - y0) as usize * 4);
+    for y in y0..y1 {
+        let start = y as usize * row + x0 as usize * 4;
+        pixels.extend_from_slice(img.rgba.get(start..start + (x1 - x0) as usize * 4)?);
+    }
+    Some((Image { width: x1 - x0, height: y1 - y0, rgba: pixels }, x0, y0))
+}
+
+/// Do the instances of `def` stay apart? A grid or brick tiling places its tiles side by side, so
+/// art that stays in its tile never overlaps another instance's; hex tilings overlap their tiles.
+fn tiles_apart(def: &vectorcraft_doc::PatternDef) -> bool {
+    use vectorcraft_doc::TileType;
+    let tiling = matches!(def.tile_type, TileType::Grid | TileType::BrickByRow { .. } | TileType::BrickByColumn { .. });
+    let inside = shown_art(def).all(|a| painted_bounds(a).is_some_and(|b| def.tile.inflate(INSIDE_TOL, INSIDE_TOL).contains_rect(b)));
+    tiling && shown_art(def).next().is_some() && inside
+}
+
+/// The objects of a tile of `def`, without hidden ones, as on the canvas.
+fn shown_art(def: &vectorcraft_doc::PatternDef) -> impl Iterator<Item = &Node> {
+    def.art.iter().map(|a| &**a).filter(|a| a.visible)
+}
+
+/// The extent `n` paints: a clipping group's clip path, else its visual bounds.
+fn painted_bounds(n: &Node) -> Option<Rect> {
+    match &n.kind {
+        NodeKind::Group { children, clip: true } => children.first().and_then(|c| c.path_data()).map(|p| p.to_bezpath().bounding_box()),
+        _ => n.visual_bounds(),
+    }
+}
+
+/// Write a pattern fill's tiles (`ops` from each start in `starts` to the next, the last to the
+/// end) with fewer shapes, when every tile drew the same plain fills: each tile's clip is left out
+/// where what it clips lies inside it already, then the n-th fill of every tile becomes one path.
+/// The tiles don't overlap ([`tiles_apart`]), so the picture is the same. → whether they merged.
+fn merge_tiles(ops: &mut Vec<Op>, starts: &[usize]) -> bool {
+    let Some(&first) = starts.first() else { return false };
+    let ends = starts.iter().skip(1).copied().chain([ops.len()]);
+    let mut tiles: Vec<Vec<(BezPath, FillRule, [u8; 3])>> = Vec::with_capacity(starts.len());
+    for (start, end) in starts.iter().copied().zip(ends) {
+        let Some(fills) = ops.get(start..end).and_then(plain_fills) else { return false };
+        // A tile off the page draws nothing.
+        if !fills.is_empty() {
+            tiles.push(fills);
+        }
+    }
+    let Some((shape, rest)) = tiles.split_first() else { return false };
+    let same = |t: &Vec<(BezPath, FillRule, [u8; 3])>| t.len() == shape.len() && t.iter().zip(shape).all(|(a, b)| (a.1, a.2) == (b.1, b.2));
+    if shape.is_empty() || !rest.iter().all(same) {
+        return false;
+    }
+    let mut merged: Vec<Op> = shape.iter().map(|(_, rule, rgb)| Op::Fill { path: BezPath::new(), rule: *rule, rgb: *rgb, paint: None }).collect();
+    for tile in &tiles {
+        for (op, (path, _, _)) in merged.iter_mut().zip(tile) {
+            if let Op::Fill { path: all, .. } = op {
+                all.extend(path.elements().iter().copied());
+            }
+        }
+    }
+    ops.truncate(first);
+    ops.extend(merged);
+    true
+}
+
+/// A tile's ops as plain fills: fills, or fills inside one clip that lies around them all
+/// already (a tile clipped to its cell). `None` for anything else (strokes, images, clips that cut).
+fn plain_fills(ops: &[Op]) -> Option<Vec<(BezPath, FillRule, [u8; 3])>> {
+    let inner = match ops {
+        [Op::Clip { path, .. }, inner @ .., Op::Unclip] => {
+            let hull = convex_polygon(path)?;
+            inner
+                .iter()
+                .all(|op| matches!(op, Op::Fill { path, .. } if path.elements().iter().all(|el| el_points(el).all(|p| inside(&hull, p)))))
+                .then_some(inner)?
+        }
+        all => all,
+    };
+    inner
+        .iter()
+        .map(|op| match op {
+            Op::Fill { path, rule, rgb, .. } => Some((path.clone(), *rule, *rgb)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The points of a path element (a curve lies inside its control points' hull).
+fn el_points(el: &PathEl) -> impl Iterator<Item = Point> {
+    let pts: Vec<Point> = match *el {
+        PathEl::MoveTo(p) | PathEl::LineTo(p) => vec![p],
+        PathEl::QuadTo(a, b) => vec![a, b],
+        PathEl::CurveTo(a, b, c) => vec![a, b, c],
+        PathEl::ClosePath => vec![],
+    };
+    pts.into_iter()
+}
+
+/// `bp` as the corners of a convex polygon, counter-clockwise: one closed figure of straight
+/// segments that turns one way. `None` for any other path.
+fn convex_polygon(bp: &BezPath) -> Option<Vec<Point>> {
+    let mut pts = Vec::new();
+    for (i, el) in bp.elements().iter().enumerate() {
+        match (i, el) {
+            (0, PathEl::MoveTo(p)) | (1.., PathEl::LineTo(p)) => pts.push(*p),
+            (1.., PathEl::ClosePath) if i + 1 == bp.elements().len() => {}
+            _ => return None,
+        }
+    }
+    if pts.len() > 1 && pts.first().zip(pts.last()).is_some_and(|(a, b)| (*a - *b).hypot() <= INSIDE_TOL) {
+        pts.pop();
+    }
+    if pts.len() < 3 {
+        return None;
+    }
+    let n = pts.len();
+    let turn = |i: usize| {
+        let (a, b, c) = (pts[i], pts[(i + 1) % n], pts[(i + 2) % n]);
+        (b - a).cross(c - b)
+    };
+    let turns: Vec<f64> = (0..n).map(turn).collect();
+    if turns.iter().any(|t| !t.is_finite()) {
+        return None;
+    }
+    if turns.iter().all(|t| *t >= -INSIDE_TOL) && turns.iter().any(|t| *t > INSIDE_TOL) {
+        Some(pts)
+    } else if turns.iter().all(|t| *t <= INSIDE_TOL) && turns.iter().any(|t| *t < -INSIDE_TOL) {
+        pts.reverse();
+        Some(pts)
+    } else {
+        None
+    }
+}
+
+/// Is `p` inside (or on) the counter-clockwise convex polygon `hull`?
+fn inside(hull: &[Point], p: Point) -> bool {
+    let n = hull.len();
+    (0..n).all(|i| {
+        let (a, b) = (hull[i], hull[(i + 1) % n]);
+        let edge = b - a;
+        let len = edge.hypot();
+        len > 0.0 && edge.cross(p - a) / len >= -INSIDE_TOL
+    })
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    fn poly(pts: &[(f64, f64)]) -> BezPath {
+        let mut bp = BezPath::new();
+        for (i, (x, y)) in pts.iter().enumerate() {
+            if i == 0 { bp.move_to((*x, *y)) } else { bp.line_to((*x, *y)) }
+        }
+        bp.close_path();
+        bp
+    }
+
+    #[test]
+    fn convex_polygons_in_either_direction_hold_what_is_inside_them() {
+        let square = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        let reversed: Vec<(f64, f64)> = square.iter().rev().copied().collect();
+        for pts in [&square[..], &reversed[..]] {
+            let hull = convex_polygon(&poly(pts)).unwrap();
+            assert!(inside(&hull, Point::new(5.0, 5.0)));
+            assert!(inside(&hull, Point::new(10.0, 3.0)), "on an edge");
+            assert!(!inside(&hull, Point::new(10.5, 3.0)));
+        }
+        // A rotated square too.
+        let diamond = convex_polygon(&poly(&[(5.0, 0.0), (10.0, 5.0), (5.0, 10.0), (0.0, 5.0)])).unwrap();
+        assert!(inside(&diamond, Point::new(5.0, 5.0)) && !inside(&diamond, Point::new(1.0, 1.0)));
+    }
+
+    #[test]
+    fn concave_curved_and_open_clips_are_not_convex_polygons() {
+        assert!(convex_polygon(&poly(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (5.0, 5.0), (0.0, 10.0)])).is_none(), "concave");
+        let mut curved = BezPath::new();
+        curved.move_to((0.0, 0.0));
+        curved.curve_to((5.0, -5.0), (10.0, -5.0), (10.0, 0.0));
+        curved.line_to((5.0, 10.0));
+        curved.close_path();
+        assert!(convex_polygon(&curved).is_none(), "curved");
+        let mut two = poly(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)]);
+        two.extend(poly(&[(5.0, 5.0), (6.0, 5.0), (6.0, 6.0)]));
+        assert!(convex_polygon(&two).is_none(), "two figures");
+        assert!(convex_polygon(&poly(&[(0.0, 0.0), (1.0, 1.0), (2.0, 2.0)])).is_none(), "a line");
+    }
+
+    /// A tile whose fill reaches past its clip keeps the clip, so the tiles aren't merged.
+    #[test]
+    fn a_clip_that_cuts_its_fill_is_kept() {
+        let clip = Op::Clip { path: poly(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]), rule: FillRule::NonZero };
+        let past =
+            Op::Fill { path: poly(&[(0.0, 0.0), (12.0, 0.0), (12.0, 10.0), (0.0, 10.0)]), rule: FillRule::NonZero, rgb: [255, 0, 0], paint: None };
+        assert!(plain_fills(&[clip.clone(), past, Op::Unclip]).is_none());
+        let within =
+            Op::Fill { path: poly(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]), rule: FillRule::NonZero, rgb: [255, 0, 0], paint: None };
+        assert_eq!(plain_fills(&[clip, within, Op::Unclip]).map(|f| f.len()), Some(1));
+    }
+}

@@ -1,0 +1,123 @@
+//! EMF and WMF through the commands: export of one artboard or each, raster effects as images,
+//! open, place, paste, and the format lists.
+
+use super::*;
+use serde_json::{Value, json};
+
+include!("../../tests/support/cmd/fileio/tests_metafile.rs");
+
+/// An export refused for an empty or non-finite artboard among the chosen ones, or for no
+/// artboard, gives the same error as before and turns no raster effect into an image; an export
+/// that goes ahead does so once, and writes what `document.export` writes.
+#[test]
+fn a_refused_export_turns_no_raster_effects_into_images() {
+    use craft_geom::Rect;
+    use vectorcraft_metafile::Kind;
+    let mut s = two_boards();
+    let id = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 30, "height": 30})).unwrap()["id"].clone();
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "ids": [id]})).unwrap();
+    let doc = s.doc().unwrap().doc.as_ref().clone();
+    let run = |doc: &vectorcraft_doc::Document, p: Value, kind: Kind| {
+        let mut calls = 0;
+        let r = super::metafile::encode_flattening(doc, &p, Some(true), kind, |d| {
+            calls += 1;
+            crate::flatten_raster_effects(d)
+        });
+        (r.map(|e| e.files).map_err(|e| e.to_string()), calls)
+    };
+    for kind in [Kind::Emf, Kind::Wmf] {
+        let (files, calls) = run(&doc, json!({}), kind);
+        assert_eq!(calls, 1, "{kind:?}");
+        let files = files.unwrap();
+        assert_eq!(files.len(), 2, "{kind:?}");
+        let r = s.execute("document.export", &json!({"format": kind.id(), "useArtboards": true})).unwrap();
+        let written: Vec<Vec<u8>> = r["files"].as_array().unwrap().iter().map(b64).collect();
+        assert_eq!(files.into_iter().map(|(_, b)| b).collect::<Vec<_>>(), written, "{kind:?}");
+        // The first artboard is fine; the second is empty, or has a corner that isn't finite.
+        let x = doc.artboards[0].rect.x1 + 10.0;
+        for empty in [Rect::new(x, 0.0, x, 100.0), Rect::new(0.0, 0.0, f64::NAN, 100.0), Rect::new(0.0, 0.0, 100.0, f64::INFINITY)] {
+            let mut bad_doc = doc.clone();
+            bad_doc.artboards[1].rect = empty;
+            for p in [json!({}), json!({"artboards": [0, 1]}), json!({"artboards": [1]})] {
+                let (files, calls) = run(&bad_doc, p.clone(), kind);
+                let e = files.err().unwrap_or_default();
+                assert!(e.contains("the export region is empty"), "{kind:?} {p}: {e}");
+                assert_eq!(calls, 0, "{kind:?} {p}");
+            }
+        }
+        // Reversed corners are an artboard like any other.
+        let mut flipped = doc.clone();
+        let r1 = flipped.artboards[1].rect;
+        flipped.artboards[1].rect = Rect::new(r1.x1, r1.y1, r1.x0, r1.y0);
+        let (files, calls) = run(&flipped, json!({}), kind);
+        assert_eq!((files.map(|f| f.len()), calls), (Ok(2), 1), "{kind:?}");
+        // No artboard to write.
+        let mut none = doc.clone();
+        none.artboards.clear();
+        let (files, calls) = run(&none, json!({}), kind);
+        let e = files.err().unwrap_or_default();
+        assert!(e.contains("the document has no artboard"), "{kind:?}: {e}");
+        assert_eq!(calls, 0, "{kind:?}");
+    }
+    // Through the command, the refusal reads as it did.
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).artboards[1].rect = Rect::new(0.0, 0.0, 0.0, 100.0);
+    let e = s.execute("document.export", &json!({"format": "emf", "useArtboards": true})).unwrap_err().to_string();
+    assert!(e.contains("the export region is empty"), "{e}");
+}
+
+/// A placeable WMF of 1 × 1 inch: a rectangle filled with a cross hatch.
+fn hatched_wmf() -> Vec<u8> {
+    let words = |w: &[u16]| w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    // The placeable header's key, handle, box, units an inch and reserved words, and their sum.
+    let head = [0xCDD7, 0x9AC6, 0, 0, 0, 1000, 1000, 1000, 0, 0];
+    let mut v = words(&head);
+    v.extend(words(&[head.iter().fold(0, |a, w| a ^ w)]));
+    let records: [&[u16]; 6] = [
+        &[0x020B, 0, 0],               // SetWindowOrg
+        &[0x020C, 1000, 1000],         // SetWindowExt
+        &[0x02FC, 2, 0x00FF, 0, 4],    // CreateBrushIndirect: a red cross hatch
+        &[0x012D, 0],                  // SelectObject
+        &[0x041B, 900, 900, 100, 100], // Rectangle (bottom, right, top, left)
+        &[0x0000],                     // EOF
+    ];
+    let size = 9 + records.iter().map(|r| r.len() + 2).sum::<usize>();
+    v.extend(words(&[1, 9, 0x0300, size as u16, 0, 1, 7, 0, 0]));
+    for r in records {
+        v.extend(words(&[r.len() as u16 + 2, 0]));
+        v.extend(words(r));
+    }
+    v
+}
+
+/// From the corner of the object `n` holds that a pattern fills to the corner of its first tile.
+fn tile_offset(n: &vectorcraft_doc::Node) -> Option<craft_geom::Vec2> {
+    let mut found = None;
+    n.walk(&mut |n| {
+        if let vectorcraft_color::Paint::Pattern { xf, .. } = n.appearance.fill_paint() {
+            found = n.geometric_bounds().map(|b| xf.translation() - b.origin().to_vec2());
+        }
+    });
+    found
+}
+
+#[test]
+fn pasted_hatches_move_with_the_objects_they_fill() {
+    let data = vectorcraft_format::base64_encode(&hatched_wmf());
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "pic.wmf", "dataBase64": data})).unwrap();
+    let opened = s.doc().unwrap().doc.layers[0].children().unwrap().iter().find_map(|n| tile_offset(n)).unwrap();
+    let mut s = session(300.0, 300.0, 1);
+    s.execute("clipboard.importEmf", &json!({"dataBase64": data, "center": [150, 150]})).unwrap();
+    let check = |s: &Session, at: f64| {
+        let doc = &s.doc().unwrap().doc;
+        // The topmost object with a pattern: the last one pasted.
+        let (n, pasted) = doc.layers[0].children().unwrap().iter().rev().find_map(|n| Some((n, tile_offset(n)?))).unwrap();
+        let b = n.geometric_bounds().unwrap();
+        assert!((b.center().x - at).abs() < 0.05, "{b:?}");
+        assert!((pasted - opened).hypot() < 1e-6, "{pasted:?}, opened with {opened:?}");
+    };
+    s.execute("edit.pasteInPlace", &json!({})).unwrap();
+    check(&s, 150.0);
+    s.execute("edit.paste", &json!({"center": [201, 103]})).unwrap();
+    check(&s, 201.0);
+}

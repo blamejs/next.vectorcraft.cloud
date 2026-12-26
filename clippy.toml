@@ -1,0 +1,12 @@
+# Tests may unwrap, expect and panic: a failing assertion is the point of a test. Shipped code may
+# not (workspace lints in Cargo.toml; AGENTS.md › Robustness).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+disallowed-types = [
+    { path = "egui::ComboBox", reason = "use craft_ui::ComboBox: egui's combo box menu can't grow back while open (egui#5225)" },
+]
+disallowed-methods = [
+    { path = "std::env::args", reason = "it panics on an argument that is not Unicode, such as the path of a file: use std::env::args_os" },
+]
+cognitive-complexity-threshold = 30
