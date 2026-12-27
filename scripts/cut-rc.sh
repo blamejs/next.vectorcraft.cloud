@@ -245,8 +245,9 @@ while read -r path; do
   [[ -n $path ]] || continue
   [[ $path != "$workflow" ]] || { echo "VectorCraft's Rust code reads $path, which this script replaces" >&2; exit 1; }
   git cat-file -e "$sha:$path" 2>/dev/null || { echo "VectorCraft's Rust code reads $path, which is not in $sha" >&2; exit 1; }
-  # The top-level on: block, from the `on:` line to the next top-level key.
-  on=$(git show "$sha:$path" | sed 's/[[:space:]]*#.*//' | awk '/^on[[:space:]]*:/ { p = 1; print; next } p && /^[^[:space:]]/ { exit } p')
+  # The top-level on: block, from the `on:` line to the next top-level key. awk reads the whole file:
+  # if it stopped early, sed could fail with a broken pipe.
+  on=$(git show "$sha:$path" | sed 's/[[:space:]]*#.*//' | awk '/^on[[:space:]]*:/ { p = 1; print; next } /^[^[:space:]]/ { p = 0 } p')
   [[ -n $on ]] || { echo "$path has no on: block" >&2; exit 1; }
   if grep -qwE 'release|rc-dry-run|workflow_run' <<<"$on" \
     || { grep -qw push <<<"$on" && ! grep -qE '^[[:space:]]+branches[[:space:]]*:' <<<"$on"; }; then
