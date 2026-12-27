@@ -317,6 +317,28 @@ test("a cut by hand still takes an older commit, and the first candidate", { ski
   assert.equal(first.version, "0.27.0-rc.1");
 });
 
+// The jobs of the workflow are larger than a pipe holds, so a reader that stops after the on: block
+// fails the command that writes them.
+test("a commit whose Rust code reads a long workflow is cut", { skip }, () => {
+  const long = `(
+  cd "$T/up"
+  git checkout -q --detach new
+  {
+    printf 'name: CI\\non:\\n  push:\\n    branches: [main]\\njobs:\\n'
+    awk 'BEGIN { for (i = 0; i < 20000; i++) print "  release" i ": step" }'
+  } >.github/workflows/ci.yml
+  echo 'const CI: &str = include_str!("../.github/workflows/ci.yml");' >ci.rs
+  git add .
+  git commit -q -m long; git tag long
+  git push -q "file://$up" long
+)`;
+  const run = cut(`${long}\n${release("new", "0.27.0-rc.10")}`, "--if-newer", "long");
+  assert.equal(run.code, "0", run.err);
+  assert.equal(run.commit, "long");
+  assert.equal(run.version, "0.27.0-rc.11");
+  assert.match(run.out, /^Keeping VectorCraft's \.github\/workflows\/ci\.yml/m);
+});
+
 test("a dry run leaves the release branch alone and refuses --if-newer", { skip }, () => {
   const dry = cut(release("new", "0.27.0-rc.10"), "--dry-run", "middle");
   assert.equal(dry.code, "0", dry.err);
