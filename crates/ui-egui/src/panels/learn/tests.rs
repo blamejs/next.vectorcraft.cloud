@@ -1,0 +1,79 @@
+use egui::accesskit::Node;
+use serde_json::json;
+use vectorcraft_engine::Session;
+
+use super::{ID, visible};
+use crate::VectorcraftApp;
+
+include!("../../tests/support/panels/learn/tests.rs");
+
+/// One frame of the whole app with `events`: the shell draws the app bar and applies the panels' toggles.
+fn shell_frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<Node> {
+    frame(app, ctx, events, |app, ui| app.ui(ui))
+}
+
+/// Hide the panels as Tab does: `window.dock`, applied by one shell frame.
+fn hide_panels(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    app.run("window.dock", json!({})).unwrap();
+    shell_frame(app, ctx, vec![]);
+}
+
+/// With the dock hidden, Learn as the front panel is not visible: `window.learn` and Window › Learn
+/// show the dock instead of closing the panel.
+#[test]
+fn window_learn_shows_a_hidden_dock() {
+    let mut app = app();
+    let ctx = app.ui_ctx.clone().expect("a window");
+    let (cmd, params) = window_learn(&app);
+    assert_eq!(app.run("window.learn", json!({"show": true})).unwrap(), json!(true));
+    hide_panels(&mut app, &ctx);
+    assert_eq!(crate::menus::checked(&app, &cmd, &params), Some(false), "Window › Learn is unchecked");
+    assert_eq!(app.run("window.learn", json!({"show": false})).unwrap(), json!(false));
+    assert!(shown(&app) && !visible(&app), "hiding a panel that cannot be seen changes nothing");
+    app.run(&cmd, params).unwrap();
+    // The window's shell shows the dock in its next pass, as it hid it.
+    shell_frame(&mut app, &ctx, vec![]);
+    assert!(visible(&app), "Window › Learn shows the dock");
+    // A full screen mode hides the panels: the panel stays the front one and shows when it ends.
+    app.ui.screen_mode = 3;
+    assert_eq!(app.run("window.learn", json!({})).unwrap(), json!(false));
+    assert!(shown(&app));
+    app.ui.screen_mode = 0;
+    assert_eq!(app.run("window.learn", json!({})).unwrap(), json!(false));
+    assert!(!shown(&app));
+}
+
+/// A missing, mistyped or unknown tool id is an error and changes nothing.
+#[test]
+fn learn_locate_tool_rejects_a_missing_or_unknown_tool() {
+    let mut app = app();
+    // PLAN: assumed `crate::toolbar::set_shown(app: &mut VectorcraftApp, shown: bool)` and `crate::toolbar::shown(ui: &UiState) -> bool` (ch.P4, chrome-w10).
+    crate::toolbar::set_shown(&mut app, false);
+    for (params, error) in [
+        (json!({}), "tool (a tool id) is required"),
+        (json!({"tool": null}), "tool (a tool id) is required"),
+        (json!({"tool": 3}), "`tool` must be a string"),
+        (json!({"tool": "nope"}), "unknown tool `nope`"),
+    ] {
+        assert_eq!(app.run("learn.locateTool", params).unwrap_err(), error);
+        assert!(app.ui.learn_locate.is_none() && !crate::toolbar::shown(&app.ui) && !app.ui.tools_drawer);
+    }
+}
+
+/// With the toolbars hidden by Presentation Mode or by Tab, nothing can be marked: the reply says
+/// so and the screen stays as it is.
+#[test]
+fn learn_locate_tool_is_unavailable_while_the_toolbars_are_hidden() {
+    let mut app = app();
+    let ctx = app.ui_ctx.clone().expect("a window");
+    app.ui.screen_mode = 3;
+    let reply = app.run("learn.locateTool", json!({"tool": "pen"})).unwrap();
+    assert_eq!((reply["location"].as_str(), reply["reason"].is_string()), (Some("unavailable"), true), "{reply}");
+    assert!(app.ui.learn_locate.is_none());
+    app.ui.screen_mode = 0;
+    hide_panels(&mut app, &ctx);
+    assert!(!crate::panel_docking::panels_shown(&app));
+    let reply = app.run("learn.locateTool", json!({"tool": "pen"})).unwrap();
+    assert_eq!(reply["location"], "unavailable", "{reply}");
+    assert!(app.ui.learn_locate.is_none() && !crate::panel_docking::panels_shown(&app), "Tab's state stays");
+}
