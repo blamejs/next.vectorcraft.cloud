@@ -350,14 +350,16 @@ test("a workflow the Rust code reads is kept without its triggers", { skip }, ()
   git commit -q -m ${name}; git tag ${name}
   git push -q "file://$up" ${name}
 )`;
-  const triggers = "on: # when it runs\n  push:\n    branches: [release]\n\n# Every day.\n  schedule:\n    - cron: \"11 18 * * *\"\n";
   const jobs = "# The jobs.\njobs:\n  tests:\n    runs-on: windows-latest\n";
-  const check = `${commit("windows", `name: Windows tests\n${triggers}permissions: {}\n${jobs}`)}
+  const map = "on: # when it runs\n  push:\n    branches: [release]\n\n# Every day.\n  schedule:\n    - cron: \"11 18 * * *\"\n";
+  for (const triggers of [map, "on:\n- push\n- pull_request\n"]) {
+    const check = `${commit("windows", `name: Windows tests\n${triggers}permissions: {}\n${jobs}`)}
 trap 'git -C "$site" show release:.github/workflows/windows-tests.yml; rm -rf "$T"' EXIT`;
-  const run = cut(`${check}\n${release("new", "0.27.0-rc.10")}`, "--if-newer", "windows");
-  assert.equal(run.code, "0", run.err);
-  assert.equal(run.commit, "windows");
-  assert.ok(run.err.endsWith(`name: Windows tests\non:\n  workflow_dispatch:\n\npermissions: {}\n${jobs}`), run.err);
+    const run = cut(`${check}\n${release("new", "0.27.0-rc.10")}`, "--if-newer", "windows");
+    assert.equal(run.code, "0", run.err);
+    assert.equal(run.commit, "windows");
+    assert.ok(run.err.endsWith(`name: Windows tests\non:\n  workflow_dispatch:\n\npermissions: {}\n${jobs}`), run.err);
+  }
 
   const none = cut(`${commit("none", jobs)}\n${release("new", "0.27.0-rc.10")}`, "none");
   assert.equal(none.code, "1");
