@@ -14,10 +14,12 @@ https://next.vectorcraft.cloud/ serves a web build of the `main` branch of https
     craft-fonts commit pinned in VectorCraft's `release.yml`. This job has no Cloudflare secrets. It uploads the zip
     as the workflow artifact `web-zip`.
   - `publish` downloads the zip and uploads it with `scripts/publish.sh` as a new build with the id
-    `<first 12 characters of the commit>.<UTC time>`. It then checks the site with `scripts/check.sh` and records the
-    result with `scripts/mark-checked.sh`. When the check shows the build is wrong, the last build that passed its
-    check is served again (`scripts/rollback.sh`). When the check cannot reach the site from the runner (for example
-    Cloudflare answering 403 to GitHub's addresses), the build stays live with a warning. A commit that failed its check is not built again until `main` moves to another
+    `<first 12 characters of the commit>.<UTC time>`. It then checks the build with `scripts/check-published.sh`,
+    which reads it back from the bucket and asks the site only where its root redirects to, and records a good
+    build with `scripts/mark-checked.sh`. When the check shows the build is wrong, the last build that passed its
+    check is served again (`scripts/rollback.sh`). When the check cannot tell (the bucket cannot be read, or the
+    site does not redirect to the build), the job fails, the build stays live, no old build is deleted, and the
+    next run publishes and checks again. A commit that failed its check is not built again until `main` moves to another
     commit or the workflow is run by hand with `force` set. `scripts/cleanup.sh` keeps the last 3 builds and
     deletes older ones. When the run's commit is not newer on `main` than the published build, the job does not
     publish it.
@@ -37,8 +39,9 @@ The repository needs two secrets:
 - `CLOUDFLARE_API_TOKEN`: an API token with the account permission Workers R2 Storage: Edit.
 - `CLOUDFLARE_ACCOUNT_ID`: the account ID.
 
-The Worker is deployed by hand: `npm ci`, `npx wrangler login`, then `npx wrangler deploy`. The bucket was created
-with `npx wrangler r2 bucket create web-app-next`.
+The Worker is deployed by hand: `npm ci`, `npx wrangler login`, then `npx wrangler deploy`. After a deploy, run
+`scripts/check.sh` on the live site (see Checks), because the workflow reads no files from the site. The bucket was
+created with `npx wrangler r2 bucket create web-app-next`.
 
 ## Release candidates
 
@@ -53,7 +56,7 @@ rerun of an older run) is not marked latest; it is listed on the Releases page. 
 from an older VectorCraft commit than the latest release is not marked latest either, whatever its
 tag. Candidates are for testing; there is no package repository.
 
-Each time `publish.yml` publishes a new `main` commit and the site check passes, its `rc` job cuts
+Each time `publish.yml` publishes a new `main` commit and the build passes its check, its `rc` job cuts
 the next candidate from that commit with `scripts/cut-rc.sh --if-newer`. The build takes about two
 hours, and a candidate can be cut by hand from a newer commit in that time. When the candidate at
 the tip of the `release` branch (`RC-SOURCE.txt` names its VectorCraft commit) or the latest release
@@ -147,7 +150,12 @@ Without that secret the job skips the cut with a notice.
 
 ## Checks
 
-- `npm test` runs the tests of the Worker and the release candidate scripts. The tests of `scripts/cut-rc.sh` use
-  local repositories and a stand-in for `gh`, and they make no network request.
-- `scripts/check.sh https://next.vectorcraft.cloud/ <id>` checks the live site, where `<id>` is the `current=` value
-  that `scripts/current.sh web-app-next` prints.
+- `npm test` runs the tests of the Worker, the check of a build and the release candidate scripts. The tests of
+  `scripts/cut-rc.sh` use local repositories and a stand-in for `gh`, and the tests of
+  `scripts/check-published.sh` use a folder in place of the bucket. They make no network request.
+- `scripts/check-published.sh web-app-next https://next.vectorcraft.cloud/ <id>` checks a build in the bucket and that
+  the site redirects to it, where `<id>` is the `current=` value that `scripts/current.sh web-app-next` prints. It
+  copies the files the app loads at its start (`scripts/copy-build.sh`) and serves the copy with the Worker's code on
+  this computer (`scripts/serve-copy.mjs`).
+- `scripts/check.sh https://next.vectorcraft.cloud/ <id>` makes the same check over the network, for a computer that
+  Cloudflare does not answer with 403.

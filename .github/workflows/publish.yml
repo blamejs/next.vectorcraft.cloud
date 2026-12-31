@@ -179,7 +179,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     outputs:
-      # true when this run published the commit and the site check passed.
+      # true when this run published the commit and its check passed.
       checked: ${{ steps.check.outcome == 'success' }}
     env:
       SHA: ${{ needs.compare.outputs.sha }}
@@ -269,24 +269,19 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           DIR: ${{ steps.site.outputs.dir }}
         run: scripts/publish.sh "$BUCKET" "${SHA:0:12}" "$DIR"
-      - name: Check the site
+      - name: Check the build
         id: check
         if: steps.publish.outputs.id != ''
         timeout-minutes: 12
         env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           ID: ${{ steps.publish.outputs.id }}
-        # An inconclusive check (the runner could not reach the site, for example Cloudflare answering
-        # 403 to a datacenter address) lets the build go through: publish.sh has already checked its
-        # files. Only a check that shows the build is wrong fails this step and rolls back.
-        run: |
-          set +e
-          scripts/check.sh "$SITE_URL" "$ID"
-          code=$?
-          if [[ $code == 3 ]]; then
-            echo "::warning::the site check could not reach $SITE_URL from the runner; build $ID stays live"
-            exit 0
-          fi
-          exit $code
+        # Fails when the build is wrong and when the check could not tell (exit 3, verdict
+        # inconclusive: the bucket could not be read, or the site does not redirect to the build).
+        # After an inconclusive check the build stays live and unchecked, no old build is deleted, and
+        # the next run publishes and checks again.
+        run: scripts/check-published.sh "$BUCKET" "$SITE_URL" "$ID"
       - name: Record the check
         if: steps.publish.outputs.id != ''
         env:
@@ -294,17 +289,17 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           ID: ${{ steps.publish.outputs.id }}
         run: scripts/mark-checked.sh "$BUCKET" "$ID"
-      # Only a failed or canceled site check rolls back; a failure to record a passed check leaves
-      # the build live and unchecked, and the next run checks it again.
+      # Only a check that finds the build wrong, or does not end, rolls back; a failure to record a
+      # passed check leaves the build live and unchecked, and the next run checks it again.
       - name: Roll back a build that fails its check
-        if: always() && steps.publish.outputs.id != '' && steps.check.outcome != 'success'
+        if: always() && steps.publish.outputs.id != '' && steps.check.outcome != 'success' && steps.check.outputs.verdict != 'inconclusive'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           ID: ${{ steps.publish.outputs.id }}
           VERDICT: ${{ steps.check.outputs.verdict }}
-        # A check that found the build wrong marks the commit as failed; an inconclusive, canceled
-        # or skipped check does not, so the next run tries the commit again.
+        # A check that found the build wrong marks the commit as failed; a canceled or skipped check
+        # does not, so the next run tries the commit again.
         run: |
           if [[ $VERDICT == bad ]]; then
             scripts/rollback.sh "$BUCKET" "$ID"
@@ -312,7 +307,7 @@ jobs:
             scripts/rollback.sh --canceled "$BUCKET" "$ID"
           fi
       - name: Delete old builds
-        if: always() && steps.fresh.outcome == 'success'
+        if: always() && steps.fresh.outcome == 'success' && steps.check.outputs.verdict != 'inconclusive'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
