@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # Check that a site serves a given build.
 #
-# Usage: scripts/check.sh <https-url-ending-in-/> <id>
+# Usage: scripts/check.sh [--once] <url-ending-in-/> <id>
+#
+# The address is an https one, or http://127.0.0.1:<port>/ for a copy on this computer.
 #
 # Checks that the site's root redirects to the build's path, /b/<id>/; that the page there and
 # every file it preloads or loads as a script come from build <id> (the X-Build header) with the
 # right types and match their integrity values; that each .wasm comes Brotli-compressed when the
 # client accepts br and decodes to the same bytes as the uncompressed .wasm; and that those start
 # with the wasm magic number. The whole check is repeated while any part fails, since Worker
-# instances read a new build id within 30 seconds of each other. Every download and wait counts
+# instances read a new build id within 30 seconds of each other. With --once it runs one time, for a
+# copy that does not change. Every download and wait counts
 # toward one limit of CHECK_SECONDS seconds (default 600). When the limit runs out, the script
 # exits 1 if any attempt showed the build is wrong (a missing file, a wrong type, an integrity or
 # Brotli mismatch), and 3 if attempts failed only on delivery (no answer, a 5xx, a timeout, or the
@@ -17,7 +20,9 @@
 set -euo pipefail
 
 die() { echo "error: $*" >&2; exit 1; }
-[[ $# -eq 2 && $1 == https://*/ ]] || die "usage: scripts/check.sh <https-url-ending-in-/> <id>"
+once=0
+if [[ ${1:-} == --once ]]; then once=1; shift; fi
+[[ $# -eq 2 && ($1 == https://*/ || $1 =~ ^http://127\.0\.0\.1:[0-9]+/$) ]] || die "usage: scripts/check.sh [--once] <url-ending-in-/> <id>"
 url=$1 id=$2
 base="${url}b/${id}/"
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -146,8 +151,8 @@ reason=
 bad_reason=
 definite=0
 until attempt; do
-  echo "not yet: $reason" >&2
-  if [[ $SECONDS -ge $((deadline - 10)) ]]; then
+  if [[ $once -eq 0 ]]; then echo "not yet: $reason" >&2; fi
+  if [[ $once -eq 1 || $SECONDS -ge $((deadline - 10)) ]]; then
     if [[ $definite -eq 1 ]]; then verdict=bad code=1 reason=$bad_reason; else verdict=inconclusive code=3; fi
     if [[ -n ${GITHUB_OUTPUT:-} ]]; then echo "verdict=$verdict" >>"$GITHUB_OUTPUT"; fi
     echo "error ($verdict): $reason" >&2

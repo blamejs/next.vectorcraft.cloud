@@ -28,22 +28,33 @@ put_text() {
   put "$1" "$work/put.txt"
 }
 
-# get_text <key>: prints the object's text, or nothing when the key does not exist. Any other
-# failure is retried and then returns 1, so a failed read is never taken for a missing key.
-get_text() {
+# get <key> <file>: downloads the object; the file's path is absolute. Returns 2 when the key does not
+# exist. Any other failure is retried and then returns 1, so a failed read is never taken for a
+# missing key. Leaves no file unless it returns 0.
+get() {
   local i
   for i in 1 2 3; do
-    rm -f "$work/get.out"
-    if wr r2 object get "$bucket/$1" --remote --file "$work/get.out" >/dev/null 2>"$work/get.err"; then
-      cat "$work/get.out" || return 1
-      return 0
-    fi
-    if grep -q 'The specified key does not exist' "$work/get.err"; then return 0; fi
+    rm -f "$2"
+    if wr r2 object get "$bucket/$1" --remote --file "$2" >/dev/null 2>"$work/get.err"; then return 0; fi
+    rm -f "$2"
+    if grep -q 'The specified key does not exist' "$work/get.err"; then return 2; fi
     echo "retrying read of $1: $(tail -n 3 "$work/get.err" | tr '\n' ' ')" >&2
     sleep $((i * 5))
   done
   echo "error: read of $1 failed" >&2
   return 1
+}
+
+# get_text <key>: prints the object's text, or nothing when the key does not exist. Returns 1 when
+# the object could not be read.
+get_text() {
+  local code=0
+  get "$1" "$work/get.out" || code=$?
+  case $code in
+    0) cat "$work/get.out" ;;
+    2) ;;
+    *) return 1 ;;
+  esac
 }
 
 # bucket_check: exits unless the bucket exists. wrangler reports a missing bucket on `r2 object get`
@@ -90,7 +101,7 @@ trim() {
 # together:
 #   current=<id>   the build the Worker serves (empty: none)
 #   previous=<id>  the build the Worker falls back to for files missing from current
-#   checked=<id>   the last build that passed scripts/check.sh; a rollback goes back to it
+#   checked=<id>   the last build that passed scripts/check-published.sh; a rollback goes back to it
 #   failed=<id>    the last build that failed its check and was rolled back
 #
 # The scripts read STATE and write it back whole, so only one of them may run at a time; the

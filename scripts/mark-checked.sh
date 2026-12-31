@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Record that a build passed scripts/check.sh.
+# Record that a build passed scripts/check-published.sh.
 #
 # Usage: scripts/mark-checked.sh <bucket> <id>
 #

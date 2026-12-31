@@ -60,7 +60,8 @@ while [[ $# -gt 0 ]]; do
     --version)
       [[ -n ${2:-} ]] || { echo "--version needs a value" >&2; exit 2; }
       base_version=$2; shift 2 ;;
-    -h | --help) sed -n '2,46p' "$0"; exit 0 ;;
+    # The comment at the top of this file.
+    -h | --help) awk 'NR > 1 { if (!/^#/) exit; print }' "$0"; exit 0 ;;
     -*) echo "unknown option $1" >&2; exit 2 ;;
     *) break ;;
   esac
