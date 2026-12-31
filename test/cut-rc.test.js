@@ -352,7 +352,7 @@ test("a workflow the Rust code reads is kept without its triggers", { skip }, ()
 )`;
   const jobs = "# The jobs.\njobs:\n  tests:\n    runs-on: windows-latest\n";
   const map = "on: # when it runs\n  push:\n    branches: [release]\n\n# Every day.\n  schedule:\n    - cron: \"11 18 * * *\"\n";
-  for (const triggers of [map, "on:\n- push\n- pull_request\n"]) {
+  for (const triggers of [map, "on:\n- push\n- pull_request\n", "on: [\n  push\n]\n"]) {
     const check = `${commit("windows", `name: Windows tests\n${triggers}permissions: {}\n${jobs}`)}
 trap 'git -C "$site" show release:.github/workflows/windows-tests.yml; rm -rf "$T"' EXIT`;
     const run = cut(`${check}\n${release("new", "0.27.0-rc.10")}`, "--if-newer", "windows");

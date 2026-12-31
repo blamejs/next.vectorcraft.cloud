@@ -247,11 +247,11 @@ while read -r path; do
   [[ $path != "$workflow" ]] || { echo "VectorCraft's Rust code reads $path, which this script replaces" >&2; exit 1; }
   git cat-file -e "$sha:$path" 2>/dev/null || { echo "VectorCraft's Rust code reads $path, which is not in $sha" >&2; exit 1; }
   # workflow_dispatch replaces the top-level on: block, which goes from the `on:` line to the next
-  # top-level key. A comment or a list item at the start of a line does not end the block. awk fails
-  # without a block.
+  # top-level key. A comment, a list item or a closing bracket at the start of a line does not end the
+  # block. awk fails without a block.
   blob=$(git show "$sha:$path" | awk '
     /^on[[:space:]]*:/ { on = 1; found = 1; print "on:"; print "  workflow_dispatch:"; print ""; next }
-    /^[^[:space:]#-]/ { on = 0 }
+    /^["\047_[:alpha:]][^:]*:/ { on = 0 }
     !on
     END { exit !found }
   ' | git hash-object -w --stdin) || { echo "$path has no on: block" >&2; exit 1; }
