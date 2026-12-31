@@ -249,26 +249,32 @@ while read -r path; do
   git cat-file -e "$sha:$path" 2>/dev/null || { echo "VectorCraft's Rust code reads $path, which is not in $sha" >&2; exit 1; }
   # Stop when the script cannot replace the triggers.
   blob=$(git show "$sha:$path" | awk '
-    /^[?]/ { unsafe = 1 }
     {
-      header = /^on *:/
+      line = $0
+      sub(/\r$/, "", line)
+      if (line ~ /^[?]/) unsafe = 1
+      header = line ~ /^on *:/
       if (header) {
         if (found) unsafe = 1
         in_triggers = found = 1
-        value = $0
+        value = line
         sub(/^on *: */, "", value)
         block = value ~ /^(#|$)/
-        if (!block && value !~ /^\[[[:alnum:]_, -]*\] *(#.*)?$/) unsafe = 1
+        if (!block && value !~ /^(\[[[:alnum:]_, -]*\]|[[:alpha:]_]+) *(#.*)?$/) unsafe = 1
         print "on:\n  workflow_dispatch:\n"
-      } else if (/^["\047_[:alpha:]]/) {
+      } else if (line ~ /^["\047_[:alpha:]]/) {
         in_triggers = 0
       }
       if (!in_triggers) { print; next }
-      if (!header && !/^( |#|$)/ && !(block && /^- /)) unsafe = 1
-      if (/^ *#/) next
-      if (/&/ || gsub(/"/, "&") % 2) unsafe = 1
+      if (!header && line !~ /^( |#|$)/ && !(block && line ~ /^- /)) unsafe = 1
+      if (line ~ /^ *#/) next
+      comment = index(line, " #")
+      before = substr(line, 1, comment - 1)
+      if (comment && gsub(/"/, "&", before) % 2 == 0 && gsub(/\047/, "&", before) % 2 == 0) line = before
+      if (line ~ /&/ || gsub(/"/, "&", line) % 2) unsafe = 1
+      if (line ~ /[[{]/ && gsub(/\047/, "&", line) % 2) unsafe = 1
 
-      value = $0
+      value = line
       sub(/^ *(- +)?/, "", value)
       sub(/^("[^"]*"|\047[^\047]*\047|[^"\047:][^:]*): +/, "", value)
       if (value ~ /^\047/ && value !~ /^\047.*\047 *(#.*)?$/) unsafe = 1

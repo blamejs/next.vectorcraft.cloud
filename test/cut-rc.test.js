@@ -352,13 +352,23 @@ test("a workflow the Rust code reads is kept without its triggers", { skip }, ()
 )`;
   const jobs = "# The jobs.\njobs:\n  tests:\n    runs-on: windows-latest\n";
   const map = "on: # when it runs\n  push:\n    branches: [release]\n    # &example \"\n\n# Every day.\n  schedule:\n    - cron: '11 18 * * *' # UTC\n";
-  for (const triggers of [map, "on:\n- push\n- pull_request\n", "on : [push, pull_request] # events\n"]) {
-    const check = `${commit("windows", `name: Windows tests\n${triggers}permissions: {}\n${jobs}`)}
+  for (const [triggers, eol] of [
+    [map, "\n"],
+    ["on:\n- push\n- pull_request\n", "\n"],
+    ["on : [push, pull_request] # events\n", "\n"],
+    [map, "\r\n"],
+    ['on:\n  push:\n    branches: [main] # CI & "release checks\n', "\n"],
+    ["on:\n  schedule:\n    - cron: '11 18 * * *' # UTC & no daylight saving\n", "\n"],
+    ["on: push\n", "\n"],
+  ]) {
+    const before = `name: Windows tests${eol}`;
+    const after = `permissions: {}\n${jobs}`.replaceAll("\n", eol);
+    const check = `${commit("windows", before + triggers.replaceAll("\n", eol) + after)}
 trap 'git -C "$site" show release:.github/workflows/windows-tests.yml; rm -rf "$T"' EXIT`;
     const run = cut(`${check}\n${release("new", "0.27.0-rc.10")}`, "--if-newer", "windows");
     assert.equal(run.code, "0", run.err);
     assert.equal(run.commit, "windows");
-    assert.ok(run.err.endsWith(`name: Windows tests\non:\n  workflow_dispatch:\n\npermissions: {}\n${jobs}`), run.err);
+    assert.ok(run.err.endsWith(`${before}on:\n  workflow_dispatch:\n\n${after}`), run.err);
   }
 
   const none = cut(`${commit("none", jobs)}\n${release("new", "0.27.0-rc.10")}`, "none");
@@ -373,6 +383,7 @@ trap 'git -C "$site" show release:.github/workflows/windows-tests.yml; rm -rf "$
     ["flow-map", `on: {\npush: {}\n}\n${jobs}`],
     ["multiline-quote", `on:\n  push:\n    branches: ["release\n# label", &branch release]\n${jobs}`],
     ["multiline-single-quote", `on:\n  push:\n    branch: 'release\n      candidate'\n${jobs}`],
+    ["multiline-flow-quote", `on:\n  workflow_dispatch:\n    inputs: {mode: {description: 'The\n      # mode', default: &mode standard}}\n${jobs}`],
     ["duplicate", `${map}${jobs}on: [push]\n`],
   ]) {
     const run = cut(`${commit(name, workflow)}\n${release("new", "0.27.0-rc.10")}`, name);
