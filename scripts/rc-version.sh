@@ -4,6 +4,8 @@
 # X.Y.Z with at most nine digits in each part, so Bash arithmetic on a part cannot overflow.
 RC_SEMVER='^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$'
 RC_EXPLICIT_VERSION='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+# X.Y.Z-dev or X.Y.Z-dev.N, with or without build metadata.
+RC_DEV_VERSION='^[0-9.]+-dev(\.[0-9]+)?(\+[0-9A-Za-z.-]+)?$'
 
 # version_newer <a> <b>: succeeds when the X.Y.Z version a is higher than b.
 version_newer() {
@@ -22,13 +24,15 @@ version_newer() {
 # VectorCraft commit, the Cargo.toml version on VectorCraft's release branch, and the highest vX.Y.Z
 # in <release-tags> (tag names, one per line). The function skips tags without the v prefix and tags
 # with any suffix, including -rc.1 and -nightly.*. It strips prerelease suffixes and build metadata
-# from Cargo.toml versions before comparing them (0.26.0-dev and 0.26.0+build.1 both count as 0.26.0).
+# from Cargo.toml versions before comparing them (0.26.0-beta.1 and 0.26.0+build.1 both count as 0.26.0).
+# A commit version with the suffix -dev names the release the commit is for: 0.29.0-dev prints 0.29.0.
+# It is left out when the release branch or a release already holds that version or a higher one.
 # An empty argument means that source could not be read. Each input and the one that wins go to
 # stderr, and the version goes to stdout. The function returns 1 when none of the three holds a version.
 rc_default_version() {
   local labels=("VectorCraft's Cargo.toml at the commit" "VectorCraft's Cargo.toml on its release branch"
     "VectorCraft's newest release, drafts included")
-  local values=("$1" "$2" "") name version best="" winner="" next i
+  local values=("$1" "$2" "") name version best="" winner="" next i dev=""
   while read -r name; do
     [[ $name == v* ]] || continue
     name=${name#v}
@@ -43,12 +47,19 @@ rc_default_version() {
       echo "${labels[i]}: ${values[i]} is not an X.Y.Z version" >&2
     else
       echo "${labels[i]}: ${values[i]}" >&2
-      if [[ -z $best ]] || version_newer "$version" "$best"; then
+      if ((i == 0)) && [[ ${values[i]} =~ $RC_DEV_VERSION ]]; then
+        dev=$version
+      elif [[ -z $best ]] || version_newer "$version" "$best"; then
         best=$version
         winner=${labels[i]}
       fi
     fi
   done
+  if [[ -n $dev ]] && { [[ -z $best ]] || version_newer "$dev" "$best"; }; then
+    echo "The commit is for $dev, from ${labels[0]}; the candidate is for $dev" >&2
+    echo "$dev"
+    return 0
+  fi
   if [[ -z $best ]]; then
     echo "none of the three sources holds a version; give one with --version" >&2
     return 1
