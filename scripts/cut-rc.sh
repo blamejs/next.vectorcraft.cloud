@@ -42,7 +42,8 @@
 # workflows are removed (its release.yml also runs on pushes to `release`), except the ones its
 # Rust code reads at compile time (xtask reads ci.yml and windows-tests.yml). Those keep their jobs,
 # but `workflow_dispatch` replaces their triggers, so the push starts none of them here. The script
-# stops when one has no `on:` block. The working tree and the index are not changed.
+# stops when one has no `on:` block, a line starting with `?`, or an anchor in its `on:` block.
+# The working tree and the index are not changed.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/rc-version.sh"
 
@@ -58,7 +59,7 @@ while [[ $# -gt 0 ]]; do
     --version)
       [[ -n ${2:-} ]] || { echo "--version needs a value" >&2; exit 2; }
       base_version=$2; shift 2 ;;
-    -h | --help) sed -n '2,45p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,46p' "$0"; exit 0 ;;
     -*) echo "unknown option $1" >&2; exit 2 ;;
     *) break ;;
   esac
@@ -248,13 +249,32 @@ while read -r path; do
   git cat-file -e "$sha:$path" 2>/dev/null || { echo "VectorCraft's Rust code reads $path, which is not in $sha" >&2; exit 1; }
   # workflow_dispatch replaces the top-level on: block, which goes from the `on:` line to the next
   # top-level key. A comment, a list item or a closing bracket at the start of a line does not end the
-  # block. awk fails without a block.
+  # block.
   blob=$(git show "$sha:$path" | awk '
-    /^on[[:space:]]*:/ { on = 1; found = 1; print "on:"; print "  workflow_dispatch:"; print ""; next }
-    /^["\047_[:alpha:]][^:]*:/ { on = 0 }
-    !on
-    END { exit !found }
-  ' | git hash-object -w --stdin) || { echo "$path has no on: block" >&2; exit 1; }
+    /^[?]/ { unsafe = 1 }
+    {
+      if ($0 ~ /^on[[:space:]]*:/) {
+        on = found = 1
+        print "on:\n  workflow_dispatch:\n"
+      } else if ($0 ~ /^["\047_[:alpha:]][^:]*:/) {
+        on = 0
+      }
+      if (on) {
+        line = $0
+        gsub(/(^|[:[{,-])[[:space:]]*("([^"\\]|\\.)*"|\047([^\047]|\047\047)*\047)/, "x", line)
+        sub(/(^|[[:space:]])#.*/, "", line)
+        if (line ~ /(^|[[:space:]:[{,-])&[^][{},[:space:]]/) unsafe = 1
+      } else print
+    }
+    END { if (unsafe) exit 2; exit !found }
+  ' | git hash-object -w --stdin) || {
+    if [[ $? == 2 ]]; then
+      echo "$path has triggers this script cannot replace" >&2
+    else
+      echo "$path has no on: block" >&2
+    fi
+    exit 1
+  }
   kept+=("$path")
   kept_blobs+=("$blob")
   echo "Keeping VectorCraft's $path without its triggers, as its Rust code reads it at compile time"

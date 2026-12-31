@@ -93,7 +93,9 @@ commit, plus `.github/workflows/rc-release.yml` and `scripts/rc-notes.sh` from t
 commit and `RC-SOURCE.txt`, which names the VectorCraft commit, the version and the craft-fonts commit pinned in VectorCraft's
 `release.yml`. VectorCraft's own workflows are removed, except the ones its Rust code reads at
 compile time (xtask reads `ci.yml` and `windows-tests.yml`). Those keep their jobs, but
-`workflow_dispatch` replaces their triggers, so the push starts none of them. The push starts `rc-release.yml`, which
+`workflow_dispatch` replaces their triggers, so the push starts none of them. The script stops if
+a kept workflow has no `on:` block, a line starting with `?`, or an anchor in its `on:` block.
+The push starts `rc-release.yml`, which
 calls the shared release workflow of storytold/craft-common-actions with VectorCraft's inputs. The
 workflow file and the actions it calls with `$/` are pinned to a commit; it calls its other actions
 at `@main`. GitHub cancels a job that reaches its time limit, and the jobs that need it, `publish`
