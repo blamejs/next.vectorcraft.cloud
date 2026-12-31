@@ -351,8 +351,8 @@ test("a workflow the Rust code reads is kept without its triggers", { skip }, ()
   git push -q "file://$up" ${name}
 )`;
   const jobs = "# The jobs.\njobs:\n  tests:\n    runs-on: windows-latest\n";
-  const map = "on: # when it runs\n  push:\n    branches: [release] # &example\n\n# Every day.\n  schedule:\n    - cron: \"11 18 * * *\"\n";
-  for (const triggers of [map, "on:\n- push\n- pull_request\n", "on: [\n  push\n]\n"]) {
+  const map = "on: # when it runs\n  push:\n    branches: [release]\n    # &example \"\n\n# Every day.\n  schedule:\n    - cron: '11 18 * * *' # UTC\n";
+  for (const triggers of [map, "on:\n- push\n- pull_request\n", "on : [push, pull_request] # events\n"]) {
     const check = `${commit("windows", `name: Windows tests\n${triggers}permissions: {}\n${jobs}`)}
 trap 'git -C "$site" show release:.github/workflows/windows-tests.yml; rm -rf "$T"' EXIT`;
     const run = cut(`${check}\n${release("new", "0.27.0-rc.10")}`, "--if-newer", "windows");
@@ -369,6 +369,11 @@ trap 'git -C "$site" show release:.github/workflows/windows-tests.yml; rm -rf "$
   for (const [name, workflow] of [
     ["explicit", `${map}${jobs}? permissions\n: {}\n`],
     ["anchor", `on:\n  push:\n    branches: ["release # label", &branch release]\n${jobs}`],
+    ["flow-list", `on: [\n  push\n]\n${jobs}`],
+    ["flow-map", `on: {\npush: {}\n}\n${jobs}`],
+    ["multiline-quote", `on:\n  push:\n    branches: ["release\n# label", &branch release]\n${jobs}`],
+    ["multiline-single-quote", `on:\n  push:\n    branch: 'release\n      candidate'\n${jobs}`],
+    ["duplicate", `${map}${jobs}on: [push]\n`],
   ]) {
     const run = cut(`${commit(name, workflow)}\n${release("new", "0.27.0-rc.10")}`, name);
     assert.equal(run.code, "1");

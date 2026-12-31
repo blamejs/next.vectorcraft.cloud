@@ -41,8 +41,8 @@
 # The script stops when VectorCraft's tree already has scripts/rc-notes.sh. VectorCraft's
 # workflows are removed (its release.yml also runs on pushes to `release`), except the ones its
 # Rust code reads at compile time (xtask reads ci.yml and windows-tests.yml). Those keep their jobs,
-# but `workflow_dispatch` replaces their triggers, so the push starts none of them here. The script
-# stops when one has no `on:` block, a line starting with `?`, or an anchor in its `on:` block.
+# but `workflow_dispatch` replaces their triggers, so the push starts none of them here.
+# The script stops when it cannot replace the triggers.
 # The working tree and the index are not changed.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/rc-version.sh"
@@ -247,24 +247,31 @@ while read -r path; do
   [[ -n $path ]] || continue
   [[ $path != "$workflow" ]] || { echo "VectorCraft's Rust code reads $path, which this script replaces" >&2; exit 1; }
   git cat-file -e "$sha:$path" 2>/dev/null || { echo "VectorCraft's Rust code reads $path, which is not in $sha" >&2; exit 1; }
-  # workflow_dispatch replaces the top-level on: block, which goes from the `on:` line to the next
-  # top-level key. A comment, a list item or a closing bracket at the start of a line does not end the
-  # block.
+  # Stop when the script cannot replace the triggers.
   blob=$(git show "$sha:$path" | awk '
     /^[?]/ { unsafe = 1 }
     {
-      if ($0 ~ /^on[[:space:]]*:/) {
-        on = found = 1
+      header = /^on *:/
+      if (header) {
+        if (found) unsafe = 1
+        in_triggers = found = 1
+        value = $0
+        sub(/^on *: */, "", value)
+        block = value ~ /^(#|$)/
+        if (!block && value !~ /^\[[[:alnum:]_, -]*\] *(#.*)?$/) unsafe = 1
         print "on:\n  workflow_dispatch:\n"
-      } else if ($0 ~ /^["\047_[:alpha:]][^:]*:/) {
-        on = 0
+      } else if (/^["\047_[:alpha:]]/) {
+        in_triggers = 0
       }
-      if (on) {
-        line = $0
-        gsub(/(^|[:[{,-])[[:space:]]*("([^"\\]|\\.)*"|\047([^\047]|\047\047)*\047)/, "x", line)
-        sub(/(^|[[:space:]])#.*/, "", line)
-        if (line ~ /(^|[[:space:]:[{,-])&[^][{},[:space:]]/) unsafe = 1
-      } else print
+      if (!in_triggers) { print; next }
+      if (!header && !/^( |#|$)/ && !(block && /^- /)) unsafe = 1
+      if (/^ *#/) next
+      if (/&/ || gsub(/"/, "&") % 2) unsafe = 1
+
+      value = $0
+      sub(/^ *(- +)?/, "", value)
+      sub(/^("[^"]*"|\047[^\047]*\047|[^"\047:][^:]*): +/, "", value)
+      if (value ~ /^\047/ && value !~ /^\047.*\047 *(#.*)?$/) unsafe = 1
     }
     END { if (unsafe) exit 2; exit !found }
   ' | git hash-object -w --stdin) || {
