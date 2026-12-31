@@ -339,6 +339,60 @@ test("a commit whose Rust code reads a long workflow is cut", { skip }, () => {
   assert.match(run.out, /^Keeping VectorCraft's \.github\/workflows\/ci\.yml/m);
 });
 
+// VectorCraft's windows-tests.yml runs on pushes to `release`, the branch the script pushes to.
+test("a workflow the Rust code reads is kept without its triggers", { skip }, () => {
+  const commit = (name, workflow) => `(
+  cd "$T/up"
+  git checkout -q --detach new
+  printf '%s' ${quote(workflow)} >.github/workflows/windows-tests.yml
+  echo 'const TESTS: &str = include_str!("../.github/workflows/windows-tests.yml");' >tests.rs
+  git add .
+  git commit -q -m ${name}; git tag ${name}
+  git push -q "file://$up" ${name}
+)`;
+  const jobs = "# The jobs.\njobs:\n  tests:\n    runs-on: windows-latest\n";
+  const map = "on: # when it runs\n  push:\n    branches: [release]\n    # &example \"\n\n# Every day.\n  schedule:\n    - cron: '11 18 * * *' # UTC\n";
+  for (const [triggers, eol] of [
+    [map, "\n"],
+    ["on:\n- push\n- pull_request\n", "\n"],
+    ["on : [push, pull_request] # events\n", "\n"],
+    [map, "\r\n"],
+    ['on:\n  push:\n    branches: [main] # CI & "release checks\n', "\n"],
+    ["on:\n  schedule:\n    - cron: '11 18 * * *' # UTC & no daylight saving\n", "\n"],
+    ["on: push\n", "\n"],
+  ]) {
+    const before = `name: Windows tests${eol}`;
+    const after = `permissions: {}\n${jobs}`.replaceAll("\n", eol);
+    const check = `${commit("windows", before + triggers.replaceAll("\n", eol) + after)}
+trap 'git -C "$site" show release:.github/workflows/windows-tests.yml; rm -rf "$T"' EXIT`;
+    const run = cut(`${check}\n${release("new", "0.27.0-rc.10")}`, "--if-newer", "windows");
+    assert.equal(run.code, "0", run.err);
+    assert.equal(run.commit, "windows");
+    assert.ok(run.err.endsWith(`${before}on:\n  workflow_dispatch:\n\n${after}`), run.err);
+  }
+
+  const none = cut(`${commit("none", jobs)}\n${release("new", "0.27.0-rc.10")}`, "none");
+  assert.equal(none.code, "1");
+  assert.equal(none.moved, "no");
+  assert.match(none.err, /windows-tests\.yml has no on: block/);
+
+  for (const [name, workflow] of [
+    ["explicit", `${map}${jobs}? permissions\n: {}\n`],
+    ["anchor", `on:\n  push:\n    branches: ["release # label", &branch release]\n${jobs}`],
+    ["flow-list", `on: [\n  push\n]\n${jobs}`],
+    ["flow-map", `on: {\npush: {}\n}\n${jobs}`],
+    ["multiline-quote", `on:\n  push:\n    branches: ["release\n# label", &branch release]\n${jobs}`],
+    ["multiline-single-quote", `on:\n  push:\n    branch: 'release\n      candidate'\n${jobs}`],
+    ["multiline-flow-quote", `on:\n  workflow_dispatch:\n    inputs: {mode: {description: 'The\n      # mode', default: &mode standard}}\n${jobs}`],
+    ["duplicate", `${map}${jobs}on: [push]\n`],
+  ]) {
+    const run = cut(`${commit(name, workflow)}\n${release("new", "0.27.0-rc.10")}`, name);
+    assert.equal(run.code, "1");
+    assert.equal(run.moved, "no");
+    assert.match(run.err, /windows-tests\.yml has triggers this script cannot replace/);
+  }
+});
+
 test("a dry run leaves the release branch alone and refuses --if-newer", { skip }, () => {
   const dry = cut(release("new", "0.27.0-rc.10"), "--dry-run", "middle");
   assert.equal(dry.code, "0", dry.err);

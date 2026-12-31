@@ -40,9 +40,10 @@
 # the VectorCraft commit, the version and the craft-fonts commit pinned in VectorCraft's release.yml.
 # The script stops when VectorCraft's tree already has scripts/rc-notes.sh. VectorCraft's
 # workflows are removed (its release.yml also runs on pushes to `release`), except the ones its
-# Rust code reads at compile time (xtask reads ci.yml). The script stops when one of those could
-# start a run here: when its `on:` block names release, rc-dry-run or workflow_run, or has a push
-# trigger without a branches filter. The working tree and the index are not changed.
+# Rust code reads at compile time (xtask reads ci.yml and windows-tests.yml). Those keep their jobs,
+# but `workflow_dispatch` replaces their triggers, so the push starts none of them here.
+# The script stops when it cannot replace the triggers.
+# The working tree and the index are not changed.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/rc-version.sh"
 
@@ -58,7 +59,7 @@ while [[ $# -gt 0 ]]; do
     --version)
       [[ -n ${2:-} ]] || { echo "--version needs a value" >&2; exit 2; }
       base_version=$2; shift 2 ;;
-    -h | --help) sed -n '2,45p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,46p' "$0"; exit 0 ;;
     -*) echo "unknown option $1" >&2; exit 2 ;;
     *) break ;;
   esac
@@ -241,22 +242,55 @@ fi
 
 # The VectorCraft workflows that its Rust code reads with include_str! or include_bytes!.
 kept=()
+kept_blobs=()
 while read -r path; do
   [[ -n $path ]] || continue
   [[ $path != "$workflow" ]] || { echo "VectorCraft's Rust code reads $path, which this script replaces" >&2; exit 1; }
   git cat-file -e "$sha:$path" 2>/dev/null || { echo "VectorCraft's Rust code reads $path, which is not in $sha" >&2; exit 1; }
-  # The top-level on: block, from the `on:` line to the next top-level key. awk reads the whole file:
-  # if it stopped early, sed could fail with a broken pipe.
-  on=$(git show "$sha:$path" | sed 's/[[:space:]]*#.*//' | awk '/^on[[:space:]]*:/ { p = 1; print; next } /^[^[:space:]]/ { p = 0 } p')
-  [[ -n $on ]] || { echo "$path has no on: block" >&2; exit 1; }
-  if grep -qwE 'release|rc-dry-run|workflow_run' <<<"$on" \
-    || { grep -qw push <<<"$on" && ! grep -qE '^[[:space:]]+branches[[:space:]]*:' <<<"$on"; }; then
-    echo "$path could start a run in this repository; its triggers:" >&2
-    printf '%s\n' "$on" >&2
+  # Stop when the script cannot replace the triggers.
+  blob=$(git show "$sha:$path" | awk '
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      if (line ~ /^[?]/) unsafe = 1
+      header = line ~ /^on *:/
+      if (header) {
+        if (found) unsafe = 1
+        in_triggers = found = 1
+        value = line
+        sub(/^on *: */, "", value)
+        block = value ~ /^(#|$)/
+        if (!block && value !~ /^(\[[[:alnum:]_, -]*\]|[[:alpha:]_]+) *(#.*)?$/) unsafe = 1
+        print "on:\n  workflow_dispatch:\n"
+      } else if (line ~ /^["\047_[:alpha:]]/) {
+        in_triggers = 0
+      }
+      if (!in_triggers) { print; next }
+      if (!header && line !~ /^( |#|$)/ && !(block && line ~ /^- /)) unsafe = 1
+      if (line ~ /^ *#/) next
+      comment = index(line, " #")
+      before = substr(line, 1, comment - 1)
+      if (comment && gsub(/"/, "&", before) % 2 == 0 && gsub(/\047/, "&", before) % 2 == 0) line = before
+      if (line ~ /&/ || gsub(/"/, "&", line) % 2) unsafe = 1
+      if (line ~ /[[{]/ && gsub(/\047/, "&", line) % 2) unsafe = 1
+
+      value = line
+      sub(/^ *(- +)?/, "", value)
+      sub(/^("[^"]*"|\047[^\047]*\047|[^"\047:][^:]*): +/, "", value)
+      if (value ~ /^\047/ && value !~ /^\047.*\047 *(#.*)?$/) unsafe = 1
+    }
+    END { if (unsafe) exit 2; exit !found }
+  ' | git hash-object -w --stdin) || {
+    if [[ $? == 2 ]]; then
+      echo "$path has triggers this script cannot replace" >&2
+    else
+      echo "$path has no on: block" >&2
+    fi
     exit 1
-  fi
+  }
   kept+=("$path")
-  echo "Keeping VectorCraft's $path, which its Rust code reads at compile time"
+  kept_blobs+=("$blob")
+  echo "Keeping VectorCraft's $path without its triggers, as its Rust code reads it at compile time"
 done < <(
   git grep -h -o -E 'include_(str|bytes)!\("[^"]*\.github/workflows/[^"]+"' "$sha" -- '*.rs' \
     | sed -E 's#.*(\.github/workflows/[^"]+)"$#\1#' | sort -u || true
@@ -270,8 +304,8 @@ export GIT_INDEX_FILE=$index
 git read-tree "$sha^{tree}"
 # -f: the temporary index is compared with this checkout's files, which it does not come from.
 git rm --cached -r -q -f --ignore-unmatch -- .github/workflows
-for path in "${kept[@]}"; do
-  git update-index --add --cacheinfo "100644,$(git rev-parse "$sha:$path"),$path"
+for i in "${!kept[@]}"; do
+  git update-index --add --cacheinfo "100644,${kept_blobs[i]},${kept[i]}"
 done
 workflow_blob=$(git rev-parse "HEAD:$workflow")
 notes_blob=$(git rev-parse "HEAD:$notes_script")
