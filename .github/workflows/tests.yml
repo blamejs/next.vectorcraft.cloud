@@ -28,6 +28,6 @@ jobs:
       - name: Run the tests
         run: |
           node --test --test-reporter=spec --test-reporter-destination=stdout \
-            --test-reporter=tap --test-reporter-destination="$RUNNER_TEMP/tests.tap" test/
+            --test-reporter=tap --test-reporter-destination="$RUNNER_TEMP/tests.tap" "test/*.test.js"
           skipped=$(sed -n 's/^# skipped //p' "$RUNNER_TEMP/tests.tap")
           [[ $skipped == 0 ]] || { echo "::error::$skipped tests were skipped"; exit 1; }
