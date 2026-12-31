@@ -12,7 +12,8 @@
 #                      newest of three versions: the one in VectorCraft's Cargo.toml at that
 #                      commit, the one in Cargo.toml on VectorCraft's release branch, and
 #                      VectorCraft's newest X.Y.Z release, drafts included, so 0.26.0 gives
-#                      0.27.0; rc and nightly releases are skipped)
+#                      0.27.0; rc and nightly releases are skipped. A commit whose version ends in
+#                      -dev is for that version, so 0.29.0-dev gives 0.29.0 until it is released)
 #   --dry-run          push to `rc-dry-run` instead: every platform except macOS is built, nothing
 #                      is signed and no release is made
 #   --if-newer         cut only when the VectorCraft commit is newer than the one the candidate on

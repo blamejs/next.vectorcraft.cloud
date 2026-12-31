@@ -113,7 +113,26 @@ test("an unreadable source falls back to the others", { skip: !hasBash }, () => 
 });
 
 test("a suffix on a Cargo.toml version is dropped", { skip: !hasBash }, () => {
-  assert.equal(rcDefault("0.26.0-dev", "", []).version, "0.27.0");
+  assert.equal(rcDefault("0.26.0-beta.1", "", []).version, "0.27.0");
+  assert.equal(rcDefault("0.26.0-devel", "", []).version, "0.27.0");
+  assert.equal(rcDefault("0.25.3", "0.26.0-dev", []).version, "0.27.0");
+});
+
+test("a commit version with -dev names the release the candidate is for", { skip: !hasBash }, () => {
+  for (const commit of ["0.29.0-dev", "0.29.0-dev.4", "0.29.0-dev+build.1"]) {
+    const run = rcDefault(commit, "0.27.0", ["v0.27.0", "v0.26.0"]);
+    assert.equal(run.status, 0, commit);
+    assert.equal(run.version, "0.29.0", commit);
+    assert.match(run.log, /The commit is for 0\.29\.0, from VectorCraft's Cargo\.toml at the commit/, commit);
+  }
+  assert.equal(rcDefault("0.29.0-dev", "0.28.0", ["v0.28.0"]).version, "0.29.0");
+  assert.equal(rcDefault("0.29.0-dev", "", []).version, "0.29.0");
+});
+
+test("a -dev version that is already released does not count", { skip: !hasBash }, () => {
+  assert.equal(rcDefault("0.29.0-dev", "0.28.0", ["v0.29.0"]).version, "0.30.0");
+  assert.equal(rcDefault("0.29.0-dev", "0.29.0", ["v0.28.0"]).version, "0.30.0");
+  assert.equal(rcDefault("0.29.0-dev", "0.29.0", ["v0.29.1"]).version, "0.30.0");
 });
 
 test("build metadata on either Cargo.toml version is dropped", { skip: !hasBash }, () => {
