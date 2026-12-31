@@ -40,9 +40,9 @@
 # the VectorCraft commit, the version and the craft-fonts commit pinned in VectorCraft's release.yml.
 # The script stops when VectorCraft's tree already has scripts/rc-notes.sh. VectorCraft's
 # workflows are removed (its release.yml also runs on pushes to `release`), except the ones its
-# Rust code reads at compile time (xtask reads ci.yml). The script stops when one of those could
-# start a run here: when its `on:` block names release, rc-dry-run or workflow_run, or has a push
-# trigger without a branches filter. The working tree and the index are not changed.
+# Rust code reads at compile time (xtask reads ci.yml and windows-tests.yml). Those keep their jobs,
+# but `workflow_dispatch` replaces their triggers, so the push starts none of them here. The script
+# stops when one has no `on:` block. The working tree and the index are not changed.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/rc-version.sh"
 
@@ -241,22 +241,22 @@ fi
 
 # The VectorCraft workflows that its Rust code reads with include_str! or include_bytes!.
 kept=()
+kept_blobs=()
 while read -r path; do
   [[ -n $path ]] || continue
   [[ $path != "$workflow" ]] || { echo "VectorCraft's Rust code reads $path, which this script replaces" >&2; exit 1; }
   git cat-file -e "$sha:$path" 2>/dev/null || { echo "VectorCraft's Rust code reads $path, which is not in $sha" >&2; exit 1; }
-  # The top-level on: block, from the `on:` line to the next top-level key. awk reads the whole file:
-  # if it stopped early, sed could fail with a broken pipe.
-  on=$(git show "$sha:$path" | sed 's/[[:space:]]*#.*//' | awk '/^on[[:space:]]*:/ { p = 1; print; next } /^[^[:space:]]/ { p = 0 } p')
-  [[ -n $on ]] || { echo "$path has no on: block" >&2; exit 1; }
-  if grep -qwE 'release|rc-dry-run|workflow_run' <<<"$on" \
-    || { grep -qw push <<<"$on" && ! grep -qE '^[[:space:]]+branches[[:space:]]*:' <<<"$on"; }; then
-    echo "$path could start a run in this repository; its triggers:" >&2
-    printf '%s\n' "$on" >&2
-    exit 1
-  fi
+  # workflow_dispatch replaces the top-level on: block, which goes from the `on:` line to the next
+  # top-level key. A comment at the start of a line does not end the block. awk fails without a block.
+  blob=$(git show "$sha:$path" | awk '
+    /^on[[:space:]]*:/ { on = 1; found = 1; print "on:"; print "  workflow_dispatch:"; print ""; next }
+    /^[^[:space:]#]/ { on = 0 }
+    !on
+    END { exit !found }
+  ' | git hash-object -w --stdin) || { echo "$path has no on: block" >&2; exit 1; }
   kept+=("$path")
-  echo "Keeping VectorCraft's $path, which its Rust code reads at compile time"
+  kept_blobs+=("$blob")
+  echo "Keeping VectorCraft's $path without its triggers, as its Rust code reads it at compile time"
 done < <(
   git grep -h -o -E 'include_(str|bytes)!\("[^"]*\.github/workflows/[^"]+"' "$sha" -- '*.rs' \
     | sed -E 's#.*(\.github/workflows/[^"]+)"$#\1#' | sort -u || true
@@ -270,8 +270,8 @@ export GIT_INDEX_FILE=$index
 git read-tree "$sha^{tree}"
 # -f: the temporary index is compared with this checkout's files, which it does not come from.
 git rm --cached -r -q -f --ignore-unmatch -- .github/workflows
-for path in "${kept[@]}"; do
-  git update-index --add --cacheinfo "100644,$(git rev-parse "$sha:$path"),$path"
+for i in "${!kept[@]}"; do
+  git update-index --add --cacheinfo "100644,${kept_blobs[i]},${kept[i]}"
 done
 workflow_blob=$(git rev-parse "HEAD:$workflow")
 notes_blob=$(git rev-parse "HEAD:$notes_script")

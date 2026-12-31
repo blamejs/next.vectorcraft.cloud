@@ -339,6 +339,32 @@ test("a commit whose Rust code reads a long workflow is cut", { skip }, () => {
   assert.match(run.out, /^Keeping VectorCraft's \.github\/workflows\/ci\.yml/m);
 });
 
+// VectorCraft's windows-tests.yml runs on pushes to `release`, the branch the script pushes to.
+test("a workflow the Rust code reads is kept without its triggers", { skip }, () => {
+  const commit = (name, workflow) => `(
+  cd "$T/up"
+  git checkout -q --detach new
+  printf '%s' ${quote(workflow)} >.github/workflows/windows-tests.yml
+  echo 'const TESTS: &str = include_str!("../.github/workflows/windows-tests.yml");' >tests.rs
+  git add .
+  git commit -q -m ${name}; git tag ${name}
+  git push -q "file://$up" ${name}
+)`;
+  const triggers = "on: # when it runs\n  push:\n    branches: [release]\n\n# Every day.\n  schedule:\n    - cron: \"11 18 * * *\"\n";
+  const jobs = "# The jobs.\njobs:\n  tests:\n    runs-on: windows-latest\n";
+  const check = `${commit("windows", `name: Windows tests\n${triggers}permissions: {}\n${jobs}`)}
+trap 'git -C "$site" show release:.github/workflows/windows-tests.yml; rm -rf "$T"' EXIT`;
+  const run = cut(`${check}\n${release("new", "0.27.0-rc.10")}`, "--if-newer", "windows");
+  assert.equal(run.code, "0", run.err);
+  assert.equal(run.commit, "windows");
+  assert.ok(run.err.endsWith(`name: Windows tests\non:\n  workflow_dispatch:\n\npermissions: {}\n${jobs}`), run.err);
+
+  const none = cut(`${commit("none", jobs)}\n${release("new", "0.27.0-rc.10")}`, "none");
+  assert.equal(none.code, "1");
+  assert.equal(none.moved, "no");
+  assert.match(none.err, /windows-tests\.yml has no on: block/);
+});
+
 test("a dry run leaves the release branch alone and refuses --if-newer", { skip }, () => {
   const dry = cut(release("new", "0.27.0-rc.10"), "--dry-run", "middle");
   assert.equal(dry.code, "0", dry.err);
