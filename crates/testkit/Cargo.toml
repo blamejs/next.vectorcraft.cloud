@@ -1,0 +1,19 @@
+[package]
+name = "vectorcraft-testkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VectorCraft test helpers for tests that use the engine: sessions, generators, invariants, and the helpers of vectorcraft-testkit-core"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+craft-geom = { workspace = true }
+vectorcraft-testkit-core = { workspace = true }
+vectorcraft-doc = { workspace = true }
+vectorcraft-engine = { workspace = true, features = ["bundled-fonts"] }
+vectorcraft-format = { workspace = true }
+serde_json = { workspace = true }
+proptest = { workspace = true }
